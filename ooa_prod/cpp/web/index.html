@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OOA Monitor</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<!-- Open Options Analysis: the local monitor served by `ooa live --api-port P --web cpp/web`. Virtual orders only.
+     Reads the JSON API on the same origin; no external scripts, fonts or styles. favicon.svg = docs/images/ooa_icon/favicon.svg. -->
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --ink: #1b1f24; --muted: #5d6673; --line: #dfe3e8;
+  --accent: #2f6fdf; --up: #1a7f4b; --down: #c23b30; --chip: #eef2f7;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #111418; --panel: #1a1f25; --ink: #e6e9ed; --muted: #9aa4b1; --line: #2c333c;
+    --accent: #6ea0ff; --up: #4cc38a; --down: #ff7a6e; --chip: #232a32;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #111418; --panel: #1a1f25; --ink: #e6e9ed; --muted: #9aa4b1; --line: #2c333c;
+  --accent: #6ea0ff; --up: #4cc38a; --down: #ff7a6e; --chip: #232a32;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { display: flex; align-items: baseline; gap: 12px; padding: 14px 16px; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
+header h1 { font-size: 17px; margin: 0; }
+header .sub { color: var(--muted); font-size: 13px; }
+header .virtual { margin-left: auto; font-size: 12px; padding: 2px 8px; border-radius: 10px; background: var(--chip); color: var(--muted); }
+main { padding: 16px; display: grid; gap: 16px; max-width: 1200px; margin: 0 auto; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.card .k { color: var(--muted); font-size: 12px; }
+.card .v { font-size: 19px; font-variant-numeric: tabular-nums; margin-top: 2px; }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; overflow: hidden; }
+section h2 { font-size: 14px; margin: 0 0 8px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { padding: 5px 8px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+th:first-child, td:first-child, .l { text-align: left; }
+th { color: var(--muted); font-weight: 600; font-size: 12px; }
+td.strike { text-align: center; font-weight: 600; background: var(--chip); }
+.up { color: var(--up); } .down { color: var(--down); } .muted { color: var(--muted); }
+input, select, button { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+button { cursor: pointer; }
+.empty { color: var(--muted); padding: 8px 0; }
+svg text { fill: var(--muted); font-size: 11px; }
+.err { color: var(--down); font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1><img src="favicon.svg" alt="" width="22" height="22" style="vertical-align:-4px;margin-right:8px">OOA Monitor</h1>
+  <span class="sub" id="clock">connecting…</span>
+  <span class="virtual">virtual paper trading</span>
+</header>
+<main>
+  <div class="cards" id="cards"></div>
+  <section>
+    <h2>Positions</h2>
+    <div class="scroll"><table id="positions"></table></div>
+  </section>
+  <section>
+    <h2>Chain
+      <input id="und" size="8" placeholder="ticker" aria-label="underlying">
+      <select id="exp" aria-label="expiry"></select>
+      <span class="muted" id="spot"></span>
+    </h2>
+    <div id="smile"></div>
+    <div class="scroll"><table id="chain"></table></div>
+  </section>
+  <section>
+    <h2>What if <span class="muted">(P&amp;L by spot shift and vol shift)</span>
+      <label class="muted">days <input id="days" size="3" value="0"></label>
+    </h2>
+    <div class="scroll"><table id="whatif"></table></div>
+  </section>
+  <section>
+    <h2>Orders</h2>
+    <div class="scroll"><table id="orders"></table></div>
+  </section>
+  <div class="err" id="err"></div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const fmt = (v, d = 2) => (v === null || v === undefined || v === "") ? "–" : Number(v).toLocaleString(undefined, {minimumFractionDigits: d, maximumFractionDigits: d});
+const cls = (v) => v > 0 ? "up" : (v < 0 ? "down" : "");
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+async function get(path) {
+  const r = await fetch(path, {cache: "no-store"});
+  if (!r.ok) throw new Error(path + ": " + r.status);
+  return r.json();
+}
+let und = new URLSearchParams(location.search).get("u") || "";
+if (!und) { try { und = localStorage.getItem("ooa.und") || ""; } catch (e) {} }
+und = und.toUpperCase();
+$("und").value = und;
+
+function cards(a) {
+  const items = [["Equity", a.equity], ["Cash", a.cash], ["Buying power", a.buying_power], ["Realized", a.realized, true],
+                 ["Unrealized", a.unrealized, true], ["Fees", a.fees]];
+  if (a.account === "margin") items.push(["Maintenance", a.maintenance_requirement], ["Excess", a.excess, true]);
+  $("cards").innerHTML = items.map(([k, v, c]) =>
+    `<div class="card"><div class="k">${k}</div><div class="v ${c ? cls(v) : ""}">${fmt(v)}</div></div>`).join("") +
+    (a.margin_call ? `<div class="card"><div class="k">Margin</div><div class="v down">CALL</div></div>` : "");
+}
+function positions(rows) {
+  if (!rows.length) { $("positions").innerHTML = `<tr><td class="empty">No open positions</td></tr>`; return; }
+  $("positions").innerHTML = `<tr><th>Instrument</th><th>Qty</th><th>Basis</th><th>Mark</th><th>Value</th><th>Unrealized</th></tr>` +
+    rows.map(p => `<tr><td>${esc(p.instrument)}</td><td>${p.qty}</td><td>${fmt(p.basis)}</td>
+      <td>${fmt(p.mark)} <span class="muted">${esc(p.mark_source)}</span></td><td>${fmt(p.market_value)}</td>
+      <td class="${cls(p.unrealized)}">${fmt(p.unrealized)}</td></tr>`).join("");
+}
+function orders(rows) {
+  rows = rows.slice(-50).reverse();
+  if (!rows.length) { $("orders").innerHTML = `<tr><td class="empty">No orders</td></tr>`; return; }
+  $("orders").innerHTML = `<tr><th>#</th><th class="l">Symbol</th><th class="l">Intent</th><th class="l">Type</th><th>Qty</th><th>Filled</th><th>Avg</th><th class="l">State</th><th class="l">Reason</th></tr>` +
+    rows.map(o => `<tr><td>${o.order_id}</td><td class="l">${esc(o.symbol)}</td><td class="l">${esc(o.intent)}</td><td class="l">${esc(o.type)} ${esc(o.tif)}</td>
+      <td>${o.qty}</td><td>${o.filled}</td><td>${fmt(o.average_price)}</td><td class="l">${esc(o.state)}</td>
+      <td class="muted" style="text-align:left">${esc(o.reason)}</td></tr>`).join("");
+}
+function smileChart(sm) {
+  if (!sm || sm.points.length < 2) { $("smile").innerHTML = ""; return; }
+  const W = 560, H = 150, P = 28;
+  const xs = sm.points.map(p => p.strike), ys = sm.points.map(p => p.iv);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys) * 0.95, y1 = Math.max(...ys) * 1.05;
+  const X = (v) => P + (v - x0) / (x1 - x0 || 1) * (W - 2 * P), Y = (v) => H - P + 8 - (v - y0) / (y1 - y0 || 1) * (H - 2 * P);
+  const path = sm.points.map((p, i) => (i ? "L" : "M") + X(p.strike).toFixed(1) + "," + Y(p.iv).toFixed(1)).join("");
+  $("smile").innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-width:${W}px" role="img" aria-label="implied volatility by strike">
+    <line x1="${P}" y1="${H - P + 8}" x2="${W - P}" y2="${H - P + 8}" stroke="var(--line)"/>
+    <path d="${path}" fill="none" stroke="var(--accent)" stroke-width="2"/>
+    ${sm.points.map(p => `<circle cx="${X(p.strike).toFixed(1)}" cy="${Y(p.iv).toFixed(1)}" r="2.5" fill="var(--accent)"><title>${p.strike}: ${(p.iv * 100).toFixed(1)}%</title></circle>`).join("")}
+    <text x="${P}" y="14">IV ${(y1 * 100).toFixed(0)}%</text><text x="${P}" y="${H - 4}">${x0}</text>
+    <text x="${W - P}" y="${H - 4}" text-anchor="end">${x1}</text></svg>`;
+}
+async function chain() {
+  if (!und) { $("chain").innerHTML = `<tr><td class="empty">Enter a ticker</td></tr>`; return; }
+  const [c, s] = await Promise.all([get("/api/chain?underlying=" + encodeURIComponent(und)),
+                                    get("/api/surface?underlying=" + encodeURIComponent(und)).catch(() => null)]);
+  $("spot").textContent = c.spot ? "spot " + fmt(c.spot) : "";
+  const exps = [...new Set(c.contracts.map(q => q.expiry))].sort();
+  const sel = $("exp"), keep = sel.value;
+  sel.innerHTML = exps.map(e => `<option>${e}</option>`).join("");
+  if (exps.includes(keep)) sel.value = keep;
+  const e = sel.value;
+  const ivOf = {};
+  const sm = s && s.smiles.find(x => x.expiry === e);
+  if (sm) sm.points.forEach(p => ivOf[p.side + p.strike] = p.iv);
+  smileChart(sm);
+  const by = {};
+  c.contracts.filter(q => q.expiry === e).forEach(q => { (by[q.strike] = by[q.strike] || {})[q.right] = q; });
+  const strikes = Object.keys(by).map(Number).sort((a, b) => a - b);
+  if (!strikes.length) { $("chain").innerHTML = `<tr><td class="empty">No quotes for ${esc(und)}</td></tr>`; return; }
+  const side = (q, r, k) => q ? `<td>${fmt(q.bid)}</td><td>${fmt(q.ask)}</td><td>${q.volume >= 0 ? q.volume : "–"}</td><td>${ivOf[r + k] ? (ivOf[r + k] * 100).toFixed(1) + "%" : "–"}</td>`
+                               : `<td>–</td><td>–</td><td>–</td><td>–</td>`;
+  $("chain").innerHTML = `<tr><th>Call bid</th><th>ask</th><th>vol</th><th>IV</th><th style="text-align:center">Strike</th><th>Put bid</th><th>ask</th><th>vol</th><th>IV</th></tr>` +
+    strikes.map(k => `<tr>${side(by[k].C, "C", k)}<td class="strike">${k}</td>${side(by[k].P, "P", k)}</tr>`).join("");
+}
+async function whatif() {
+  const w = await get("/api/whatif?days=" + encodeURIComponent($("days").value || "0"));
+  if (!w.positions) { $("whatif").innerHTML = `<tr><td class="empty">No positions to shift</td></tr>`; return; }
+  const vols = [...new Set(w.grid.map(g => g.vol_points))], spots = [...new Set(w.grid.map(g => g.spot_pct))];
+  $("whatif").innerHTML = `<tr><th>Spot</th>${vols.map(v => `<th>vol ${v > 0 ? "+" : ""}${v}</th>`).join("")}</tr>` +
+    spots.map(sp => `<tr><td>${sp > 0 ? "+" : ""}${sp}%</td>${vols.map(v => {
+      const g = w.grid.find(x => x.spot_pct === sp && x.vol_points === v); return `<td class="${cls(g.pnl)}">${fmt(g.pnl)}</td>`; }).join("")}</tr>`).join("");
+}
+async function refresh() {
+  try {
+    const [clock, acct, pos, ords] = await Promise.all([get("/api/clock"), get("/api/account"), get("/api/positions"), get("/api/orders")]);
+    $("clock").textContent = clock.now + " ET" + (clock.live ? " · live" : " · replay");
+    cards(acct); positions(pos); orders(ords);
+    await Promise.all([chain(), whatif()]);
+    $("err").textContent = "";
+  } catch (e) { $("err").textContent = "Cannot reach the ooa API: " + e.message; }
+}
+$("und").addEventListener("change", () => { und = $("und").value.trim().toUpperCase(); $("und").value = und;
+  try { localStorage.setItem("ooa.und", und); } catch (e) {} refresh(); });
+$("exp").addEventListener("change", () => chain().catch(() => {}));
+$("days").addEventListener("change", () => whatif().catch(() => {}));
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

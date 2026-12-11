@@ -1,0 +1,16 @@
+// ----------------------------------------------------------- //
+// C++ Header File (template)
+// C++ Compiler Used: GNU
+// Produced By: DataReel Software Development Team
+// File Creation Date: 12/09/2026
+// Date Last Modified: 12/09/2026
+// Copyright (c) 2001-2026 DataReel Software Development
+// SPDX-License-Identifier: GPL-3.0-or-later
+// ----------------------------------------------------------- //
+// ooa_notice_text.h.in: CMake writes <build>/generated/ooa_notice_text.h from this, with the repo's NOTICE and
+// version.txt, for the Help menu's Legal Notices and About items (view_common.cpp AddOoaHelpMenu).
+// ----------------------------------------------------------- //
+#pragma once
+
+static const char OOA_NOTICE_TEXT[] = R"OOA_NOTICE(@OOA_NOTICE_TEXT@)OOA_NOTICE";
+static const char OOA_VERSION_TEXT[] = "@OOA_VERSION_TEXT@";

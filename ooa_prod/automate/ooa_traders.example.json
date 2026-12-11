@@ -1,0 +1,143 @@
+{
+  "comment": "OOA AI options traders (automate/ooa_ai_traders.sh). Each runs in its own virtual account and folder. The stub traders are rules models (no AI cost); the Claude trader is off until enabled (it uses the logged-in Claude Code, auth cli, or ANTHROPIC_API_KEY with auth api_key). Virtual only.",
+  "traders": [
+    {
+      "name": "stub_directional",
+      "model": {
+        "backend": "stub",
+        "style": "directional"
+      },
+      "underlyings": [
+        "SYN"
+      ],
+      "windows": [
+        "09:45-15:30"
+      ],
+      "every_min": 30,
+      "starting_cash": "100000",
+      "limits": {
+        "max_contracts_per_order": 10,
+        "max_open_contracts": 20,
+        "max_daily_loss": "2000",
+        "max_margin_pct": 40,
+        "min_open_interest": 100,
+        "min_volume": 5
+      }
+    },
+    {
+      "name": "stub_premium",
+      "model": {
+        "backend": "stub",
+        "style": "premium"
+      },
+      "underlyings": [
+        "SYN"
+      ],
+      "windows": [
+        "10:00-15:00"
+      ],
+      "every_min": 60,
+      "starting_cash": "100000",
+      "limits": {
+        "max_contracts_per_order": 8,
+        "max_open_contracts": 16,
+        "max_daily_loss": "1500",
+        "max_margin_pct": 30,
+        "min_open_interest": 100,
+        "min_volume": 5
+      }
+    },
+    {
+      "name": "stub_naked_guard",
+      "model": {
+        "backend": "stub",
+        "style": "naked"
+      },
+      "underlyings": [
+        "SYN"
+      ],
+      "windows": [
+        "10:00-11:00"
+      ],
+      "every_min": 30,
+      "starting_cash": "100000",
+      "limits": {
+        "allow_naked_shorts": false,
+        "min_open_interest": 100,
+        "min_volume": 5
+      }
+    },
+    {
+      "name": "ai_options",
+      "enabled": false,
+      "ai_policy": true,
+      "model": {
+        "backend": "claude_code",
+        "auth": "cli",
+        "model": "claude-sonnet-5-5",
+        "timeout_sec": 300
+      },
+      "underlyings": [
+        "SPY",
+        "QQQ"
+      ],
+      "windows": [
+        "09:45-10:45"
+      ],
+      "every_min": 20,
+      "max_cost_usd_per_day": 2.0,
+      "starting_cash": "25000",
+      "limits": {
+        "max_contracts_per_order": 4,
+        "max_open_contracts": 12,
+        "max_daily_loss": "750",
+        "max_margin_pct": 40,
+        "min_open_interest": 200,
+        "min_volume": 20,
+        "allow_unknown_liquidity": true
+      }
+    },
+    {
+      "name": "personal_options",
+      "enabled": false,
+      "technicals": true,
+      "model": {
+        "backend": "rules",
+        "style": "personal",
+        "params": {}
+      },
+      "underlyings": [
+        "SPY",
+        "QQQ",
+        "NVDA",
+        "AMD",
+        "TSLA",
+        "MU",
+        "AVGO",
+        "PLTR",
+        "META",
+        "AAPL",
+        "MSFT",
+        "AMZN"
+      ],
+      "windows": [
+        "09:45-15:30"
+      ],
+      "every_min": 5,
+      "max_cost_usd_per_day": 0,
+      "starting_cash": "25000",
+      "chain_expiries": 12,
+      "chain_strikes": 5,
+      "max_days": 30,
+      "limits": {
+        "max_contracts_per_order": 10,
+        "max_open_contracts": 40,
+        "max_daily_loss": "750",
+        "max_margin_pct": 40,
+        "min_open_interest": 100,
+        "min_volume": 10,
+        "allow_unknown_liquidity": true
+      }
+    }
+  ]
+}

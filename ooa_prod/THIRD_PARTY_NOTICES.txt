@@ -1,0 +1,27 @@
+Open Options Analysis (OOA) - third-party notices
+Verify versions when the source is published.
+
+Component              Version   License                       How used
+---------------------  --------  ----------------------------  -----------------------------------
+DataReel               7.5       GNU LGPL v3 or later          vendored in cpp/3plibs/datareel,
+                                                               statically linked (ooa_marketdata,
+                                                               the engine, tools and tests)
+EPDB (encrypted        current   GNU GPL v3 or later           separate program (epdb_auth_tool);
+ password database)                                            called, not linked
+wxWidgets              3.3.4     wxWindows Library Licence 3.1 statically linked (OOA C++ windows)
+OpenSSL                3.x       Apache License 2.0            dynamically linked (via DataReel)
+zlib                   system    zlib license                  dynamically linked (via DataReel)
+nlohmann/json          3.11.3    MIT                           header-only, cpp/3plibs/third_party
+                                                               (LICENSE.MIT next to json.hpp)
+Python (CPython)       3.9+      PSF License                   runtime for the python/ and
+                                                               automate/ scripts
+
+Notes
+- OOA is released as source code only; no binaries are distributed.
+  Anyone who builds it links these components on their own system.
+- All licenses above are compatible with GNU GPL v3. OpenSSL 1.1.1 and
+  earlier use the old OpenSSL/SSLeay license, which is not; build against
+  OpenSSL 3.x (RHEL 9 and 10).
+- DataReel (LGPL, full text in COPYING.LESSER) is vendored in source form
+  and statically linked when built.
+- nlohmann/json's MIT license is kept next to it (LICENSE.MIT).

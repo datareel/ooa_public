@@ -1,0 +1,18 @@
+Open Options Analysis (OOA) public twin - third-party notices
+Verify versions when the source is published.
+
+Component              Version   License                       How used
+---------------------  --------  ----------------------------  -----------------------------------
+Python (CPython)       3.9+      PSF License                   runtime; the python/ooa package uses
+                                                               only the standard library
+Tk / tkinter           system    Tcl/Tk license (BSD-style)    the Tk windows (oca_monitor style)
+EPDB (encrypted        current   GNU GPL v3 or later           separate program (epdb_auth_tool);
+ password database)                                            called, not linked
+
+The ooa_prod/ folder is a staging copy of ooa_prod (C++ on DataReel 7.5.2)
+and carries its own LICENSE, COPYING.LESSER, NOTICE and
+THIRD_PARTY_NOTICES.txt.
+
+Notes
+- OOA is released as source code only; no binaries are distributed.
+- All licenses above are compatible with GNU GPL v3.

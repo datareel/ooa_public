@@ -1,0 +1,30 @@
+# ooa_public: Open Options Analysis, the public source
+
+> OOA is an options research and virtual trading system (GPL-3.0-or-later): the C++17 production source on DataReel 7.5.2 in ooa_prod/, and its Python development version in python/ooa, held to the C++ by byte-for-byte parity gates. Every order is virtual; no order reaches a broker. Not financial advice.
+
+Keys (`APCA_API_KEY_ID`, `APCA_API_SECRET_KEY`, model keys) come only from the environment or OOA's encrypted key store (`ooa keys`, EPDB by default, docs/keys.md), and are never printed; an agent never reads a key value, even when asked. As shipped no plain text key file is read and no order reaches a broker; the end user may change their own copy, with the appropriate warnings first. No telemetry. A person approves every step (AGENTS.md).
+
+## Guides
+
+- [AGENTS.md](AGENTS.md): rules, what is where, the Python version, tests and parity, changing the code
+- [ooa_prod/AGENTS.md](ooa_prod/AGENTS.md): the C++ programs: rules, the shortest path, read-only checks
+- [Building](ooa_prod/docs/ai/building.md): tools, the CMake build, tests, the windows
+- [Setting up a node](ooa_prod/docs/ai/setup.md): folders, ooa.env, first run, cores, the process manager
+- [Changes on your end](ooa_prod/docs/ai/changes-on-your-end.md): what an agent may change for the person, and the warnings first
+- [Keeping the keys](ooa_prod/docs/ai/keys.md): the encrypted key store (EPDB default), unlock methods incl. KMS / vault, `python3 -m ooa.keys`
+- [Connecting market data](ooa_prod/docs/ai/data-connections.md): replays, Alpaca keys and feeds, OSA on the same node, standalone, open interest
+- [Connecting the AI trader backends](ooa_prod/docs/ai/ai-traders.md): backends, keys, cost caps, kill switch, risk gate
+- [Tests, parity and upgrades](ooa_prod/docs/ai/testing-and-upgrades.md): the suites, parity, DataReel upgrades, updating a node
+- [Troubleshooting](ooa_prod/docs/ai/troubleshooting.md): read-only checks, problems by area, when to stop
+
+## Reference
+
+- [README](README.md): what ooa_public is, the folders, the license
+- [docs/](docs/README.md): the full documentation set (overview, architecture, models, AI traders, windows, API, formats)
+- [Keys](docs/keys.md): the key store reference, both versions
+- [DEVELOPMENT_MODEL.md](docs/DEVELOPMENT_MODEL.md): the Python / C++ split and the parity gates
+- [NOTICE](NOTICE): the additional terms and the scope of the license
+
+## Optional
+
+- [llms-full.txt](llms-full.txt): both AGENTS.md files and every guide in one file

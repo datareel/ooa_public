@@ -1,0 +1,30 @@
+# OOA (Open Options Analysis)
+
+> OOA is a C++17 options research and virtual trading system on DataReel 7.5.2 (GPL-3.0-or-later): option pricing, replay and live Alpaca OPRA market data, virtual orders with realistic fills, cash and Reg T margin accounts, a JSONL journal with restart recovery, C++ windows, and AI options trader cores. Every order is virtual; no order reaches a broker. Not financial advice.
+
+Build with CMake (`cmake -S cpp -B cpp/build && cmake --build cpp/build -j4`), test with `ctest --test-dir cpp/build`. Market data keys (`APCA_API_KEY_ID`, `APCA_API_SECRET_KEY`) and model keys come only from the environment or OOA's encrypted key store (`ooa keys`: EPDB by default; key file, RSA, smart card, command, AWS / GCP / Azure / Vault unlock; docs/keys.md), and are never printed; an agent never reads a key value, even when asked. As shipped no plain text key file is read and no order reaches a broker; the end user may change their own copy, with the appropriate warnings first (docs/ai/changes-on-your-end.md). No telemetry. A person approves every step (AGENTS.md).
+
+## Guides
+
+- [AGENTS.md](AGENTS.md): rules for AI-assisted work, what is where, the shortest path, changing the code, read-only checks
+- [Building](docs/ai/building.md): tools, the CMake build, tests, the windows, menu entries
+- [Setting up a node](docs/ai/setup.md): folders, ooa.env, first run, cores, the process manager
+- [Changes on your end](docs/ai/changes-on-your-end.md): what an agent may change for the person, and the warnings first
+- [Keys](docs/ai/keys.md): OOA's encrypted key store (EPDB default), unattended unlock (KMS, vault, command, RSA, key file), checks
+- [Connecting market data](docs/ai/data-connections.md): replays, Alpaca keys and feeds, OSA on the same node, standalone, open interest
+- [Connecting the AI trader backends](docs/ai/ai-traders.md): stub, rules, claude_code, api and command backends, keys, cost caps, kill switch, risk gate
+- [Tests, parity and upgrades](docs/ai/testing-and-upgrades.md): the suites, parity with the Python version, DataReel upgrades, updating a node
+- [Troubleshooting](docs/ai/troubleshooting.md): read-only checks, problems by area, when to stop
+
+## Reference
+
+- [README](README.md): what OOA is, the folders, the license
+- [docs/](docs/README.md): install, quickstart, operations, CLI, cores, manager, configuration
+- [CLI reference](docs/cli.md): every `ooa` command and option
+- [Keys reference](docs/keys.md): `ooa keys`, every unlock method and provider
+- [Configuration](docs/reference/config.md): environment variables, fee schedule, session settings, launcher config
+- [NOTICE](NOTICE): the additional terms and the scope of the license
+
+## Optional
+
+- [llms-full.txt](llms-full.txt): AGENTS.md and every guide in one file

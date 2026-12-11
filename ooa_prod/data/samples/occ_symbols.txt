@@ -1,0 +1,7 @@
+# Sample OCC symbols (21-character padded form, then the compact form Alpaca uses). Test data, not quotes.
+AAPL  250117C00190000
+SPY   261218P00512500
+SPXW  261127P05900000
+QQQ   270115C00450000
+AAPL1 260619P00095000
+SPY261218P00512500
