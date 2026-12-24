@@ -1,6 +1,6 @@
 # Connecting the AI trader backends
 
-Rules: [AGENTS.md](../../AGENTS.md) section 1 (rules 2 and 5). References: [../cores.md](../cores.md), ooa_public
+Rules: [AGENTS.md](../../AGENTS.md) section 1 (rules 2 and 7). References: [../cores.md](../cores.md), ooa_public
 `docs/ai_traders.md`, the code in `cpp/src/agents/` (`ai_model.h` for the backends, `ai_trader.cpp` for the risk
 gate).
 

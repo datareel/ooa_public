@@ -51,6 +51,7 @@ struct Source {
   std::string open_error;
   std::unique_ptr<KeyStore> ks;
   std::map<std::string, std::string> values;   // env name -> value ("" = not in the store)
+  std::map<std::string, std::string> given;    // set_key: values given to the running process
 };
 
 Source &source() {
@@ -202,6 +203,12 @@ std::string live_key(const std::string &env_name, std::string *why) {
 
 namespace {
 std::string lookup(const std::string &env_name, std::string *why) {
+  {
+    Source &g = source();
+    std::lock_guard<std::mutex> lock(g.mu);
+    auto it = g.given.find(env_name);
+    if(it != g.given.end()) return it->second;
+  }
   std::string k = trim_right(sys::env(env_name.c_str()));
   if(!k.empty()) return k;
   std::string record, field;
@@ -234,6 +241,52 @@ std::string lookup(const std::string &env_name, std::string *why) {
   return it->second;
 }
 }  // namespace
+
+void set_key(const std::string &env_name, const std::string &value) {
+  Source &s = source();
+  std::lock_guard<std::mutex> lock(s.mu);
+  auto it = s.given.find(env_name);
+  if(it != s.given.end()) {
+    sys::wipe(it->second);
+    s.given.erase(it);
+  }
+  if(!value.empty()) s.given[env_name] = value;
+}
+
+std::string read_again(const std::string &env_name, std::string *why) {
+  if(env_name.empty() || is_live_key_name(env_name)) {
+    if(why) *why = env_name.empty() ? "no key variable named" : env_name + " names a live trading key: OOA never accepts one (virtual trading only)";
+    return "";
+  }
+  const std::string prog = sys::env("OOA_KEYS_REFRESH");
+  if(!prog.empty()) {
+    sys::ProgramResult p = sys::run_program({prog, env_name}, "", 60);
+    std::string v = p.started && !p.timed_out && p.exit_code == 0 ? trim_right(p.out) : "";
+    sys::wipe(p.out);
+    if(v.empty() && why)
+      *why = "no key: " + env_name + (!p.started ? ": the refresh program did not start" : p.timed_out ? ": the refresh program took too long"
+                                      : " was not found by the refresh program (exit " + std::to_string(p.exit_code) + ")");
+    return v;
+  }
+  {   // the store again, not what was read before
+    Source &s = source();
+    std::lock_guard<std::mutex> lock(s.mu);
+    for(auto &kv : s.values) sys::wipe(kv.second);
+    s.values.clear();
+    s.ks.reset();
+    s.tried = false;
+    s.open_error.clear();
+    std::string record, field, v;
+    if(record_for(env_name, record, field) && open_store(s)) {
+      Result r = s.ks->get(record, field, v);
+      v = r.ok ? trim_right(v) : "";
+      if(!v.empty()) return v;
+    }
+  }
+  std::string v = trim_right(sys::env(env_name.c_str()));
+  if(v.empty() && why) *why = "no key: " + env_name + " is neither in OOA's keys database nor in the environment";
+  return v;
+}
 
 bool save_key(const std::string &env_name, const std::string &value, std::string *why) {
   std::string record, field;
@@ -269,6 +322,8 @@ void reset_key_source() {
   std::lock_guard<std::mutex> lock(s.mu);
   for(auto &kv : s.values) sys::wipe(kv.second);
   s.values.clear();
+  for(auto &kv : s.given) sys::wipe(kv.second);
+  s.given.clear();
   s.ks.reset();
   s.tried = false;
   s.open_error.clear();

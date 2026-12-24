@@ -41,7 +41,7 @@ step that changes `~/3plibs`: ask first. Configure it static (`--disable-shared`
 
     ctest --test-dir cpp/build --output-on-failure
 
-20 suites, all expected to pass. Without Alpaca keys in the environment the one live test prints `skipped`; without
+Every suite is expected to pass. Without Alpaca keys in the environment the one live test prints `skipped`; without
 the windows `test_gui_start` is skipped. A failure is a stop-and-report (troubleshooting.md), not something to
 patch around.
 

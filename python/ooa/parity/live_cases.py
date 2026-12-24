@@ -26,7 +26,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', '..'))
 from ooa.core.calendar import eastern_iso, parse_time  # noqa: E402
-from ooa.marketdata.alpaca_live import AlpacaConfig, AlpacaLiveSource  # noqa: E402
+from ooa.marketdata.alpaca_live import AlpacaConfig, AlpacaLiveSource, FarRange  # noqa: E402
 from ooa.marketdata.options_activity import ActivityTracker  # noqa: E402
 from ooa.store.chain_store import ChainStore, DbReplaySource  # noqa: E402
 from ooa.store.quote_recorder import QuoteRecorder, RecorderConfig  # noqa: E402
@@ -47,10 +47,21 @@ def _split(s, c):
 
 
 def answer(case, fx, out):
+    down = [False]
+
+    def record(r):
+        out.write('  %s,%s,%d,%d,%d,%d\n' % (r.csv(), r.aggressor, r.last_size, r.quote_ts, r.poll, 1 if r.far else 0))
+
+    def notices():
+        for n in src.take_notices():
+            out.write('  notice: %s\n' % n)
+
     def get(url, headers):
         out.write('GET %s (%d headers)\n' % (url, len(headers)))
         path = url[len('https://data.alpaca.markets'):]
         f = ''
+        if down[0] and '/options/' in path:
+            return 500, '', ''
         if path.startswith('/v2/stocks/snapshots?symbols='):
             f = 'batch_' + path[29:]
         elif path.startswith('/v2/stocks/'):
@@ -67,7 +78,7 @@ def answer(case, fx, out):
     lines = open(case).read().split('\n')
     cfg = AlpacaConfig()
     conv = {'max_days': int, 'stock_batch': int, 'request_poll_seconds': int, 'poll_seconds': int, 'max_pages': int,
-            'bar_max_age_sec': int, 'strike_pct': float, 'request_strike_pct': float}
+            'bar_max_age_sec': int, 'stale_after_sec': int, 'strike_pct': float, 'request_strike_pct': float}
     for l in lines:
         w = _split(l, '\t')
         if len(w) >= 3 and w[0] == 'cfg':
@@ -99,10 +110,28 @@ def answer(case, fx, out):
                 src.skipped_requested))
             out.write('  last error: %s\n' % src.last_error)
             for r in rows:
-                out.write('  %s,%s,%d\n' % (r.csv(), r.aggressor, r.last_size))
+                record(r)
                 activity.observe(r)
                 if recorder is not None:
                     recorder.observe(r)
+            notices()
+        elif w[0] == 'barfile' and len(w) >= 3:   # a copy of the bar file for this side
+            os.makedirs(os.path.dirname(w[2]), exist_ok=True)
+            shutil.copyfile(w[1], w[2])
+        elif w[0] == 'bar' and len(w) >= 3:       # OSA writes on while the host polls
+            with open(w[1], 'a') as f:
+                f.write(w[2] + '\n')
+        elif w[0] == 'down' and len(w) >= 2:
+            down[0] = w[1] == '1'
+        elif w[0] == 'far' and len(w) >= 9:
+            src.set_far({w[1]: FarRange(w[2], int(w[3]), int(w[4]), *[float(x) for x in w[5:9]])})
+        elif w[0] == 'farpoll' and len(w) >= 2:
+            clock[0] = int(w[1])
+            rows = src.far_once()
+            out.write('far %d records, calls %d, errors %d, last error: %s\n' % (len(rows), src.far_calls, src.errors, src.last_error))
+            for r in rows:
+                record(r)
+            notices()
         elif w[0] == 'activity' and len(w) >= 3:
             out.write('activity write %d\n' % activity.write(w[1], int(w[2])))
         elif w[0] == 'record' and len(w) >= 2 and recorder is not None:
@@ -126,13 +155,18 @@ def answer(case, fx, out):
             out.write('  %d rows\n' % n)
 
 
+# The exchange's own quote times: good ones, with fractions, malformed, missing
+QUOTE_TIMES = [{'t': '2026-12-07T14:59:50Z'}, {'t': '2026-12-08T15:00:12.123456789Z'}, {'t': '2026-12-09T15:01:07.5Z'}, {'t': '2026-12-10T15:00:30Z'},
+               {'t': 'soon'}, {'t': 5}, {'t': '2026-12-09T15:01:07.Z'}, {}]
+
+
 def _snap(rnd, sym, exp, right, k, spot):
     intrinsic = max(spot - k, 0) if right == 'C' else max(k - spot, 0)
     mid = round(intrinsic + rnd.uniform(0.05, 4), 2)
     bid, ask = max(round(mid - rnd.uniform(0.01, 0.2), 2), 0), round(mid + rnd.uniform(0.01, 0.2), 2)
     if rnd.random() < .05:
         bid, ask = ask, bid   # crossed: the parser swaps
-    s = {'latestQuote': {'bp': bid, 'ap': ask, 'bs': rnd.randint(1, 50), 'as': rnd.randint(1, 50), 'bx': 'C'},
+    s = {'latestQuote': {'bp': bid, 'ap': ask, 'bs': rnd.randint(1, 50), 'as': rnd.randint(1, 50), 'bx': 'C', **rnd.choice(QUOTE_TIMES)},
          'latestTrade': {'p': rnd.choice([bid, ask, mid, round(ask + 0.1, 2)]), 's': rnd.randint(1, 30)},
          'greeks': {'delta': round(rnd.uniform(-1, 1), 4)}, 'impliedVolatility': round(rnd.uniform(0.1, 1), 4)}
     if rnd.random() < .9:
@@ -185,17 +219,27 @@ def make_case(rnd, d, i):
     os.makedirs(os.path.join(bars, day), exist_ok=True)
     t0 = parse_time(day + 'T10:00:00') // 10 ** 9
     with open(os.path.join(bars, day, 'bars.jsonl'), 'w') as f:
+        step, finished = rnd.choice([1, 5, 5]), rnd.choice([1, 1, True, None])
         for s in ('BAR1', 'BAR2', 'SPY'):
-            for m in range(-30, 40, rnd.choice([1, 5])):
-                f.write(json.dumps({'k': 'm', 's': s, 'ts': t0 + 60 * m, 'c': round(spots.get(s, 100) + m * 0.01, 2)}) + '\n')
+            gaps, stray = rnd.random() < .3, rnd.random() < .3   # seldom traded; a bar off the grid
+            for m in sorted(set(range(rnd.choice([-30, -120]), rnd.choice([1, 40]), step)) | ({-rnd.randint(1, 9)} if stray else set())):
+                if gaps and rnd.random() < .5:
+                    continue
+                b = {'k': 'm', 's': s, 'ts': t0 + 60 * m, 'c': round(spots.get(s, 100) + m * 0.01, 2)}
+                if finished is not None:
+                    b['f'] = finished
+                f.write(json.dumps(b) + '\n')
         f.write('{"k": "q", "s": "SPY"}\nnot json\n{"k": "m", "s": "BAR2", "ts": 1, "c": 5}\n{"k": "m", "s": "ABC", "ts": %d, "c": "x"}\n' % t0)
         f.write('{"k": "m", "s": "BAR1", "ts": %d, "c": 9' % t0)   # a torn last line
     L = ['cfg\tfeed\t' + rnd.choice(['opra', 'indicative']), 'cfg\tstrike_pct\t' + rnd.choice(['15', '5', '0', '2.5']),
          'cfg\tstock_batch\t%d' % rnd.choice([100, 2, 1]), 'cfg\trequest_poll_seconds\t%d' % rnd.choice([240, 60]),
          'cfg\trequest_strike_pct\t' + rnd.choice(['0', '10']), 'cfg\tmax_days\t%d' % rnd.choice([30, 45, 7]),
-         'cfg\tshared_dir\t{SIDE}/shared', 'cfg\tmax_pages\t%d' % rnd.choice([10, 2])]
+         'cfg\tstale_after_sec\t%d' % rnd.choice([60, 60, 20, 0]), 'cfg\tshared_dir\t{SIDE}/shared', 'cfg\tmax_pages\t%d' % rnd.choice([10, 2])]
+    live_bars = False
     if rnd.random() < .7:
-        L.append('cfg\tosa_bars_dir\t' + bars)
+        L += ['barfile\t%s\t{SIDE}/bars/%s/bars.jsonl' % (os.path.join(bars, day, 'bars.jsonl'), day), 'cfg\tosa_bars_dir\t{SIDE}/bars',
+              'bar\t{SIDE}/bars/%s/bars.jsonl\t}' % day]   # ends the torn line
+        live_bars = True
     L += ['under\t' + ','.join(syms), 'recorder\t{SIDE}/db']
     if rnd.random() < .5:
         L.append('requested\t' + ','.join(rnd.sample(syms, rnd.randint(1, len(syms)))))
@@ -208,7 +252,21 @@ def make_case(rnd, d, i):
     t = t0 * 10 ** 9
     for p in range(rnd.randint(2, 6)):
         t += rnd.choice([15, 15, 30, 61, 200, 400]) * 10 ** 9
+        if rnd.random() < .3:   # the option pages fail from here on, or work again
+            L.append('down\t%d' % rnd.randint(0, 1))
+        if live_bars and rnd.random() < .6:   # a bar forming, or its finished line
+            now_s = t // 10 ** 9
+            start = now_s - now_s % 300 - rnd.choice([0, 0, 300])
+            L.append('bar\t{SIDE}/bars/%s/bars.jsonl\t%s' % (day, json.dumps({
+                'k': 'm', 's': rnd.choice(['BAR1', 'BAR2', 'SPY']), 'ts': start, 'c': rnd.choice([99.5, 101.25]), 'f': rnd.choice([0, 0, 1])})))
         L.append('poll\t%d' % t)
+        if rnd.random() < .4:
+            s = rnd.choice(syms)
+            k = rnd.choice([(0, 0), (round(spots[s] * 0.7), round(spots[s] * 1.05))])
+            L.append('far\t%s\t%s\t%d\t%d\t%g\t%g\t%g\t%g' % (s, rnd.choice('PCB'), rnd.choice([0, 30, 60]), rnd.choice([90, 180]),
+                                                              rnd.choice([0, 5, 10]), rnd.choice([20, 45, 100]), k[0], k[1]))
+        if rnd.random() < .5:
+            L.append('farpoll\t%d' % (t + 10 ** 9))
         if rnd.random() < .3:
             L.append('under\t' + ','.join(rnd.sample(syms, rnd.randint(1, len(syms)))))
         if rnd.random() < .5:

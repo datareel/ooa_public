@@ -4,7 +4,8 @@
 # NOTICE. Not financial advice: for data analysis only.
 
 """Restart recovery from the journal (port of cpp/src/trading/recovery): rebuild the ledger and the working orders
-from the order, fill and settlement events, then check the rebuilt books against the last snapshot (or end of day).
+from the order, fill and settlement events, then check the rebuilt books against the last snapshot (or end of day), at
+the snapshot's own place in the journal.
 
     recover_journal(path)        (Recovered, '') or (None, error)
     recover_journal_text(text)   the same from the journal's text
@@ -86,6 +87,30 @@ def _items(v):
     return [] if v is None else [v]
 
 
+def _against_snapshot(ledger, s):
+    """The rebuilt books against a snapshot, at the snapshot's own place in the journal: the mismatches."""
+    out = []
+    cash = ledger.cash()
+    if money(s, 'cash') != cash:
+        out.append('cash %s != snapshot %s' % (money_text(cash), money_text(money(s, 'cash'))))
+    snap = {}
+    for p in _items(s.get('positions')):
+        snap[string(p, 'instrument')] = (integer(p, 'qty'), money(p, 'basis'))
+    for inst in ledger.open_instruments():
+        q, b = ledger.position(inst), ledger.basis(inst)
+        if inst not in snap:
+            out.append('%s: %d held, not in the snapshot' % (inst, q))
+            continue
+        sq, sb = snap.pop(inst)
+        if sq != q:
+            out.append('%s: qty %d != snapshot %d' % (inst, q, sq))
+        if sb != b:
+            out.append('%s: basis %s != snapshot %s' % (inst, money_text(b), money_text(sb)))
+    for inst in sorted(snap):
+        out.append(inst + ': in the snapshot, not in the rebuilt books')
+    return out
+
+
 _END_STATES = {'rejected': OrderState.REJECTED, 'cancelled': OrderState.CANCELLED, 'expired': OrderState.EXPIRED}
 _SETTLEMENTS = ('exercise', 'assignment', 'early_assignment', 'cash_settlement', 'expired_worthless')
 
@@ -93,7 +118,6 @@ _SETTLEMENTS = ('exercise', 'assignment', 'early_assignment', 'cash_settlement',
 def recover_journal_text(text):
     r = Recovered()
     orders = {}
-    last_snapshot = None
     started = False
     for line in text.split('\n'):
         if not line:
@@ -186,31 +210,14 @@ def recover_journal_text(text):
         elif ev in _SETTLEMENTS:
             _settle(r.ledger, ts, j, ev)
         elif ev in ('snapshot', 'end_of_day'):
-            last_snapshot = j
+            # The books at this point of the journal must match it. Fills after the last snapshot (a host killed between
+            # a fill and its next snapshot) are replayed on top: they are not in it, and are not a mismatch.
+            r.snapshot_found = True
+            r.snapshot_time = string(j, 'time')
+            r.mismatches = _against_snapshot(r.ledger, j)
     if not started:
         return None, 'journal has no start record'
     r.working = [orders[k] for k in sorted(orders) if working(orders[k].state)]
-    if last_snapshot is not None:
-        r.snapshot_found = True
-        r.snapshot_time = string(last_snapshot, 'time')
-        cash = r.ledger.cash()
-        if money(last_snapshot, 'cash') != cash:
-            r.mismatches.append('cash %s != snapshot %s' % (money_text(cash), money_text(money(last_snapshot, 'cash'))))
-        snap = {}
-        for p in _items(last_snapshot.get('positions')):
-            snap[string(p, 'instrument')] = (integer(p, 'qty'), money(p, 'basis'))
-        for inst in r.ledger.open_instruments():
-            q, b = r.ledger.position(inst), r.ledger.basis(inst)
-            if inst not in snap:
-                r.mismatches.append('%s: %d held, not in the snapshot' % (inst, q))
-                continue
-            sq, sb = snap.pop(inst)
-            if sq != q:
-                r.mismatches.append('%s: qty %d != snapshot %d' % (inst, q, sq))
-            if sb != b:
-                r.mismatches.append('%s: basis %s != snapshot %s' % (inst, money_text(b), money_text(sb)))
-        for inst in sorted(snap):
-            r.mismatches.append(inst + ': in the snapshot, not in the rebuilt books')
     why = r.ledger.check()
     if why:
         r.mismatches.append('ledger: ' + why)

@@ -6,7 +6,7 @@
 """AI options traders (port of cpp/src/agents/ai_trader): a model reads a context file (the account, positions,
 each underlying's options read and near-the-money chain, its own playbook, lessons and results) and writes an
 options_plan/1 decision; the risk gate checks every entry before it reaches the engine; open entries are managed
-(take profit, stop loss, expiry-day close at 15:30 ET) and their outcomes recorded.
+(take profit, stop loss, expiry-day close 30 minutes before the close: 15:30 ET, 12:30 on an early close) and their outcomes recorded.
 
 The trader's folder: context/run_N.json and run_N_decision.json, decisions.jsonl, runs.log, costs.jsonl,
 outcomes.jsonl, lessons.jsonl, playbook.md, policy.json / policy.jsonl (ai_policy), KILL (stops new runs).
@@ -18,21 +18,21 @@ import time
 from dataclasses import dataclass, field
 from typing import List, Tuple
 
-from ..core.calendar import date_text, days_from_civil, eastern_iso, utc_to_eastern_date
+from ..core.calendar import date_text, days_from_civil, eastern_iso, market_close_minute, utc_to_eastern_date
 from ..core.contract import default_contract
 from ..core.cxxsort import cxx_sort
-from ..core.event_queue import EventType, OrderLegSpec, OrderSubmit, Side
+from ..core.event_queue import POLL_MORE, POLL_NONE, EventType, OrderLegSpec, OrderSubmit, Side
 from ..core.money import money_text, parse_money
 from ..core.occ import OptionRight, parse_occ
 from ..core.types import K_NS_PER_SECOND, K_PRICE_SCALE
 from ..pricing.bsm import BsmInputs, bsm_greeks
 from ..pricing.inputs import years_to_expiry
 from ..pricing.iv import IvStatus, bsm_implied_vol
-from ..trading.orders import OrderState, side_of, working
+from ..trading.orders import Intent, OrderState, side_of, working
 from ..trading.strategy import Strategy, attach_strategy, options_read
 from . import njson
 from .ai_model import ModelConfig, make_model, model_config_from_json
-from .osa_signals import feed_history, feed_intraday, flow_side, osa_inputs, read_osa_feed, short_interest
+from .osa_signals import feed_history, feed_intraday, feed_technicals, flow_side, osa_inputs, read_osa_feed, short_interest
 
 K_MAX_WATCHED_UNDERLYINGS = 40   # what one live poller can follow every few seconds, not a trading rule
 
@@ -51,6 +51,24 @@ class RiskLimits:
     max_shares_per_order: int = 1000
     max_stock_pct: float = 50.0        # a stock position's value after the trade, percent of equity
     allow_short_stock: bool = False
+    # A fixed premium budget (12/23/2026). Dollars of premium and fees paid for options, 0: no cap. The period cap
+    # counts every purchase of the calendar period, read back from the journal after a restart; a sale or a profit gives
+    # nothing back. The open cap is the cost of what is held and working. With either, only single long options are bought.
+    max_period_premium: int = 0
+    premium_period_months: int = 1     # 1: a calendar month, 3: a quarter, 12: a year
+    max_open_premium: int = 0
+    long_options_only: bool = False    # no short leg, no spread, no shares
+
+
+@dataclass
+class FarChain:
+    """core.json "far_chain": the options this core reads beyond the common poll (alpaca_live.FarRange)."""
+    on: bool = False
+    right: str = 'P'
+    min_days: int = 30
+    max_days: int = 180
+    min_otm_pct: float = 5.0
+    max_otm_pct: float = 45.0
 
 
 @dataclass
@@ -68,7 +86,20 @@ class AiTraderConfig:
     chain_expiries: int = 3
     max_days: int = 45
     limits: RiskLimits = field(default_factory=RiskLimits)
+    technicals: bool = False  # each underlying in the context gets "technicals" (osa_signals feed_technicals)
     ai_policy: bool = False   # the trader writes its own risk policy (policy.json) and watch list
+    far: FarChain = field(default_factory=FarChain)   # the context's chain is then this range, not the strikes near the price
+    # Loss fixes (12/14/2026). Every one is off at its legacy value, which keeps the behavior before them
+    last_entry_min: int = -1        # "last_entry": "14:30": no new entries from then (ET); -1 / "" = none
+    flat_by_min: int = -1           # "flat_by": "15:45": every open entry is closed from then (ET), no overnight
+    tp_sl_basis: str = 'paid'       # "paid": take profit / stop as percent of the net paid; "mid": of the entry's mid
+                                    # net when it was submitted (the spread paid is not a loss)
+    combo_width_cap: bool = False   # a multi-leg fill is never past the combination's payoff range (FillConfig.combo_payoff_cap)
+    exit_style: str = 'market'      # "market"; "mid_walk": a limit at the mid, walked toward the far side
+    exit_walk_steps: int = 3        #   in this many steps, one every exit_walk_sec, then a market order
+    exit_walk_sec: int = 20
+    credit_stop_max_ratio: float = 0.0   # > 0: a credit entry's stop % is at most this times its take profit %
+    prompt_notes: List[str] = field(default_factory=list)   # added to the AI prompt as this core's guidance
 
 
 _WINDOW = re.compile(r'\s*([+-]?\d+):\s*([+-]?\d+)-\s*([+-]?\d+):\s*([+-]?\d+)')
@@ -80,6 +111,28 @@ def parse_window(s):
         return None
     h1, m1, h2, m2 = (int(x) for x in m.groups())
     return h1 * 60 + m1, h2 * 60 + m2
+
+
+_HHMM = re.compile(r'\s*([+-]?\d+):\s*([+-]?\d+)\Z')
+
+
+def parse_hhmm(s):
+    """"HH:MM" -> minutes after midnight, -1 when empty or not a time."""
+    m = _HHMM.match(s)
+    if not m:
+        return -1
+    h, mi = int(m.group(1)), int(m.group(2))
+    return h * 60 + mi if 0 <= h <= 23 and 0 <= mi <= 59 else -1
+
+
+def hhmm_text(minutes):
+    return '%02d:%02d' % (minutes // 60 % 24, minutes % 60)
+
+
+def expiry_close_sec(d):
+    """Seconds after midnight ET from which an entry with a leg that expires today is closed: 30 minutes before the
+    close, 15:30 (12:30 on an early close). manage() closes from it and run_once() refuses new entries from it."""
+    return (market_close_minute(d) - 30) * 60
 
 
 def money_of(j, k, d):
@@ -122,7 +175,27 @@ def trader_config_from_json(j):
     c.chain_strikes = njson.value(j, 'chain_strikes', c.chain_strikes)
     c.chain_expiries = njson.value(j, 'chain_expiries', c.chain_expiries)
     c.max_days = njson.value(j, 'max_days', c.max_days)
+    if isinstance(j.get('far_chain'), dict):
+        f, cf = j['far_chain'], c.far
+        cf.on = True
+        cf.right = {'call': 'C', 'both': 'B'}.get(njson.value(f, 'right', 'put'), 'P')
+        for k in ('min_days', 'max_days', 'min_otm_pct', 'max_otm_pct'):
+            setattr(cf, k, njson.value(f, k, getattr(cf, k)))
+    c.technicals = njson.value(j, 'technicals', c.technicals)
     c.ai_policy = njson.value(j, 'ai_policy', c.ai_policy)
+    # Loss fixes (12/14/2026), docs/core_settings.md
+    if isinstance(j.get('last_entry'), str):
+        c.last_entry_min = parse_hhmm(j['last_entry'])
+    if isinstance(j.get('flat_by'), str):
+        c.flat_by_min = parse_hhmm(j['flat_by'])
+    c.tp_sl_basis = 'mid' if njson.value(j, 'tp_sl_basis', c.tp_sl_basis) == 'mid' else 'paid'
+    c.combo_width_cap = njson.value(j, 'combo_width_cap', c.combo_width_cap)
+    c.exit_style = 'mid_walk' if njson.value(j, 'exit_style', c.exit_style) == 'mid_walk' else 'market'
+    c.exit_walk_steps = max(1, njson.value(j, 'exit_walk_steps', c.exit_walk_steps))
+    c.exit_walk_sec = max(1, njson.value(j, 'exit_walk_sec', c.exit_walk_sec))
+    c.credit_stop_max_ratio = max(0.0, njson.value(j, 'credit_stop_max_ratio', c.credit_stop_max_ratio))
+    n = j.get('prompt_notes')
+    c.prompt_notes = [x for x in ([n] if isinstance(n, str) else n if isinstance(n, list) else []) if isinstance(x, str) and x]
     if 'limits' in j:
         l, cl = j['limits'], c.limits
         cl.max_contracts_per_order = njson.value(l, 'max_contracts_per_order', cl.max_contracts_per_order)
@@ -136,6 +209,10 @@ def trader_config_from_json(j):
         cl.max_shares_per_order = njson.value(l, 'max_shares_per_order', cl.max_shares_per_order)
         cl.max_stock_pct = njson.value(l, 'max_stock_pct', cl.max_stock_pct)
         cl.allow_short_stock = njson.value(l, 'allow_short_stock', cl.allow_short_stock)
+        cl.max_period_premium = money_of(l, 'max_period_premium', cl.max_period_premium)
+        cl.premium_period_months = njson.value(l, 'premium_period_months', cl.premium_period_months)
+        cl.max_open_premium = money_of(l, 'max_open_premium', cl.max_open_premium)
+        cl.long_options_only = njson.value(l, 'long_options_only', cl.long_options_only)
     return c
 
 
@@ -222,32 +299,43 @@ def news_context(data_dir, watched, now):
     hot, mine = {}, {}
     want = set(watched)
     since = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t - 6 * 3600))
+    # One item counts once, by its last line: an update has the same id, and the reader may give the last days again after
+    # OSA moved to the other computer (12/24/2026)
+    news, at = [], {}   # at: id -> its place in news
     for back in (1, 0):
         day = time.strftime('%Y-%m-%d', time.gmtime(t - back * 86400))
         for line in njson.lines(os.path.join(data_dir, 'news', 'alpaca' if standalone_mode() else 'osa', 'items', day + '.jsonl')):
             j = njson.parse(line)
             if not isinstance(j, dict):
                 continue
-            when = njson.value(j, 'time', '')
-            if when.encode() < since.encode():
+            id = j['id'] if isinstance(j.get('id'), str) else ''
+            if id and id in at:
+                news[at[id]] = j
                 continue
-            title = njson.cut(njson.value(j, 'title', ''), 160)
-            rating = njson.value(j, 'rating', '')
-            if not isinstance(j.get('symbols'), list):
+            if id:
+                at[id] = len(news)
+            news.append(j)
+    for j in news:
+        when = njson.value(j, 'time', '')
+        if when.encode() < since.encode():
+            continue
+        title = njson.cut(njson.value(j, 'title', ''), 160)
+        rating = njson.value(j, 'rating', '')
+        if not isinstance(j.get('symbols'), list):
+            continue
+        for sy in j['symbols']:
+            if not isinstance(sy, str):
                 continue
-            for sy in j['symbols']:
-                if not isinstance(sy, str):
-                    continue
-                h = hot.setdefault(sy, {'n': 0, 'up': 0, 'down': 0, 'latest_time': '', 'latest_title': ''})
-                h['n'] += 1
-                if rating.startswith('up'):
-                    h['up'] += 1
-                if rating.startswith('down'):
-                    h['down'] += 1
-                if when.encode() >= h['latest_time'].encode():
-                    h['latest_time'], h['latest_title'] = when, title
-                if sy in want:
-                    mine.setdefault(sy, []).append((when, title))
+            h = hot.setdefault(sy, {'n': 0, 'up': 0, 'down': 0, 'latest_time': '', 'latest_title': ''})
+            h['n'] += 1
+            if rating.startswith('up'):
+                h['up'] += 1
+            if rating.startswith('down'):
+                h['down'] += 1
+            if when.encode() >= h['latest_time'].encode():
+                h['latest_time'], h['latest_title'] = when, title
+            if sy in want:
+                mine.setdefault(sy, []).append((when, title))
     v = cxx_sort([(k, hot[k]) for k in sorted(hot, key=lambda s: s.encode())], lambda a, b: a[1]['n'] > b[1]['n'])
     for k, h in v[:20]:
         out['hot'].append({'ticker': k, 'items_6h': h['n'], 'rated_up': h['up'], 'rated_down': h['down'], 'latest': h['latest_title']})
@@ -495,11 +583,24 @@ class Entry:
     closed_why: str = ''
     opened: int = 0
     restored: bool = False     # rebuilt from the journal after a restart
+    deferred_logged: bool = False   # a close waiting for a quote was logged (once until real quotes return)
+    stale_logged: bool = False      # its quotes went stale and that was logged (once until they are fresh again)
+    entry_mid: int = 0         # per share, the legs' mid net when the entry was submitted (0: unknown)
+    walk_step: int = 0         # exit_style mid_walk: the step of the working exit limit
+    walk_at: int = 0           #   and when it went out
     stock: str = ''            # a stock entry (12/06/2026): its ticker (legs empty), bought (BTO) or sold short (STO)
     stock_intent: str = ''
 
     def multiplier(self):
         return 100 if not self.stock else 1
+
+
+@dataclass
+class Premium:
+    period: int = 0
+    open: int = 0
+    buys: int = 0       # option purchases ever
+    last_buy: int = 0
 
 
 def _limits_json(l, unknown=False):
@@ -528,6 +629,8 @@ class AiTrader(Strategy):
         self.entries = []
         self.recent = []
         self.restore_done = False
+        self.draining = False
+        self._paid = {}   # order -> [first fill time, premium and fees paid]
         self.load_policy()
 
     def name(self):
@@ -637,6 +740,7 @@ class AiTrader(Strategy):
 
     def attach(self, s):
         self.session = s
+        s.set_combo_payoff_cap(self.cfg.combo_width_cap)
         attach_strategy(s, self)
 
     def update_config(self, cfg):
@@ -644,7 +748,47 @@ class AiTrader(Strategy):
         self.cfg = cfg
         self.cfg.name, self.cfg.starting_cash, self.cfg.account_type = keep.name, keep.starting_cash, keep.account_type
         self.model = make_model(self.cfg.model)
+        if self.session is not None:
+            self.session.set_combo_payoff_cap(self.cfg.combo_width_cap)
         self.load_policy()
+
+    # Draining (a core that is removed or disabled while it holds something, 12/23/2026): no new plan, its waiting entry
+    # orders are cancelled, and its open entries keep their take profit, stop and closing times until they are gone.
+    # stop_entries() takes no lock: a plan being made now opens nothing either. set_draining() takes the session lock.
+    def stop_entries(self):
+        self.draining = True
+
+    def set_draining(self, on):
+        if self.session is None:
+            self._set_draining(on)
+            return
+        with self.session.mutex:
+            self._set_draining(on)
+
+    def _set_draining(self, on):
+        s = self.session
+        self.draining = on
+        self.append('runs.log', (eastern_iso(s.now) if s is not None else '-') + (
+            ' draining: no new entries, open ones are managed until they are closed' if on else ' no longer draining'))
+        if not on or s is None:
+            return
+        # The entries' orders still waiting: only those (an exit order keeps working)
+        exits = {en.exit_order for en in self.entries if en.exit_order}
+        for id in sorted(s.orders):
+            o = s.orders[id]
+            if working(o.state) and id not in exits and any(i in (Intent.BTO, Intent.STO) for i in (
+                    [l.intent for l in o.legs] if o.legs else [o.intent])):
+                s.cancel(id, 'core draining')
+
+    def set_prompt(self, prompt):
+        """The host's shared instructions from the next run on (the session lock held by the caller)."""
+        self.prompt = prompt
+
+    def prompt_text(self):
+        if not self.cfg.prompt_notes:
+            return self.prompt
+        return (self.prompt + "\n\n## This core's guidance (set by its owner in core.json)\n\n"
+                + ''.join('- ' + n + '\n' for n in self.cfg.prompt_notes))
 
     def killed(self):
         """None, or why (the KILL file's first line)."""
@@ -668,8 +812,12 @@ class AiTrader(Strategy):
     def on_event(self, ctx, e):
         if e.type() != EventType.UNDERLYING:
             return
-        u = e.payload.symbol
-        if self.cfg.underlyings and u not in self.cfg.underlyings:
+        u, poll = e.payload.symbol, e.payload.poll
+        # A live poll (12/22/2026): decide once, on its last record, when the option quotes of every name are in. The last
+        # record may carry a name this core does not follow: it closes the poll for all.
+        if poll == POLL_MORE:
+            return
+        if poll == POLL_NONE and self.cfg.underlyings and u not in self.cfg.underlyings:
             return
         d, sod = utc_to_eastern_date(ctx.now())
         if self.day.date != date_text(d):
@@ -678,10 +826,15 @@ class AiTrader(Strategy):
         if not self.restore_done:
             self.restore_done = True
             self.restore_entries(ctx)
+            self.load_premium()
         self.manage(ctx)
         minute = sod // 60
         in_window = any(w[0] <= minute <= w[1] for w in self.cfg.windows)
-        if not in_window or not self.cfg.enabled:
+        # No new plan after the stock close (4:00 PM, 1:00 PM on an early close): the option quotes stop moving and a
+        # virtual fill on them would not be real; the take profit, stop and expiry closes above still run
+        if minute >= market_close_minute(d):
+            in_window = False
+        if not in_window or self.draining or not self.cfg.enabled:
             return
         if self.last_run is not None and ctx.now() - self.last_run < self.cfg.every_min * 60 * K_NS_PER_SECOND:
             return
@@ -707,6 +860,13 @@ class AiTrader(Strategy):
             pol = njson.parse(njson.read_text(self._path('policy.json')))
             if isinstance(pol, dict) and 'notes' in pol:
                 c['your_policy_notes'] = pol['notes']
+        l = self.cfg.limits
+        if l.max_period_premium > 0 or l.max_open_premium > 0:
+            p = self.premium(ctx)
+            c['premium'] = {'period_paid': p.period / 1e4, 'period_cap': l.max_period_premium / 1e4,
+                            'period_months': l.premium_period_months, 'open': p.open / 1e4, 'open_cap': l.max_open_premium / 1e4,
+                            'buys': p.buys, 'days_since_buy': days_from_civil(utc_to_eastern_date(ctx.now())[0]) - days_from_civil(
+                                utc_to_eastern_date(p.last_buy)[0]) if p.last_buy else None}
         c['positions'] = []
         if self.session is not None:
             for p in self.session.positions():
@@ -740,6 +900,10 @@ class AiTrader(Strategy):
                 intra = feed_intraday(of, ctx.now())
                 if intra is not None:
                     uj['intraday'] = intra
+                if self.cfg.technicals:
+                    tech = feed_technicals(of, ctx.now())
+                    if tech is not None:
+                        uj['technicals'] = tech
             si = short_interest(osa_in, u)
             if si is not None:
                 uj['short_interest'] = si
@@ -773,12 +937,22 @@ class AiTrader(Strategy):
             for q in qs:
                 k = q.contract.strike_milli / 1000.0
                 e = date_text(q.contract.expiry)
-                if e not in keep or k < lo or k > hi:
-                    continue
                 right = q.contract.right.value
+                if self.cfg.far.on:   # the far chain of this core, not the strikes near the price
+                    f = self.cfg.far
+                    away = days_from_civil(q.contract.expiry) - tdays
+                    otm = (1 - k / spot if right == 'P' else k / spot - 1) * 100
+                    if away < f.min_days or away > f.max_days or otm < f.min_otm_pct or otm > f.max_otm_pct or f.right not in ('B', right):
+                        continue
+                elif e not in keep or k < lo or k > hi:
+                    continue
                 qj = {'symbol': q.contract.to_compact(), 'expiry': e, 'days': days_from_civil(q.contract.expiry) - tdays,
                       'right': right, 'strike': k, 'bid': q.bid / 1e4, 'ask': q.ask / 1e4,
                       'open_interest': q.open_interest, 'volume': q.volume}
+                if ctx.quote_age_on():   # live: how old the quote is; an entry on a stale one is refused
+                    qj['quote_age_sec'] = njson.c_round(ctx.quote_age_sec(q))
+                    if ctx.stale(q):
+                        qj['stale'] = True
                 if q.bid > 0 and q.ask > 0:
                     t = years_to_expiry(ctx.now(), default_contract(q.contract))
                     iv = bsm_implied_vol((q.bid + q.ask) / 2e4, BsmInputs(spot, k, t, 0.04, 0, 0, right))
@@ -830,11 +1004,29 @@ class AiTrader(Strategy):
                                                        'state': x.state if x is not None else 'none',
                                                        'reason': x.reason if x is not None else ''}))
             return
+        # An entry filled only in part (12/22/2026): the rest is cancelled, nothing more is bought once the exit is decided,
+        # and the exit is for what was filled, not for what was ordered ("not enough long contracts to close")
+        ent = None if en.restored else ctx.order(en.order_id)
+        if ent is not None:
+            if working(ent.state):
+                ctx.cancel(en.order_id)
+            if ent.filled > 0:
+                en.qty = min(en.qty, ent.filled)
         for l in en.legs:
             if ctx.position(l.contract) == 0:
                 continue   # already gone (expired, assigned)
             q = ctx.quote(l.contract)
-            if l.intent == 'BTO' and (q is None or q.bid <= 0):
+            if q is None or (q.bid <= 0 and q.ask <= 0):
+                # No quote yet (the host just started, or a poll failed): nothing is known about this leg, so the close
+                # waits for a quote and manage() judges it again on the next cycle
+                if not en.deferred_logged:
+                    self.append('decisions.jsonl', njson.dump({
+                        'time': eastern_iso(ctx.now()), 'trader': self.cfg.name, 'exit': why, 'entry_order': en.order_id,
+                        'state': 'deferred', 'reason': 'no quote for ' + l.contract.to_compact() + ': retried next cycle'}))
+                en.deferred_logged = True
+                en.closed_why = ''
+                return
+            if l.intent == 'BTO' and q.bid <= 0:   # quoted with no bid: worthless to sell, left to expire
                 left += ('' if not left else ' ') + l.contract.to_compact()
                 continue
             o.legs.append(OrderLegSpec(l.contract, reverse_intent(l.intent), l.ratio))
@@ -847,57 +1039,162 @@ class AiTrader(Strategy):
         else:
             o.intent, o.contract = 'COMBO', o.legs[0].contract
         o.quantity = en.qty
+        if self.cfg.exit_style == 'mid_walk':
+            # What is still held (a walked limit may have filled in part before it was replaced)
+            held = en.qty
+            for l in o.legs or [OrderLegSpec(o.contract, o.intent, 1)]:
+                held = min(held, abs(ctx.position(l.contract)) // max(1, l.ratio))
+            if held > 0:
+                o.quantity = held
+            # exit_style mid_walk (12/14/2026): step 0 a limit at the mid, each step exit_walk_sec later a limit nearer the
+            # far side, after exit_walk_steps a market order; the fill simulator fills a limit only when the far side
+            # reaches it (a sale when the bid is at or over it)
+            lim = self._walk_limit(ctx, o, en.walk_step) if en.walk_step < self.cfg.exit_walk_steps else None
+            if lim is not None:
+                o.type, o.limit = 'limit', lim
+                en.walk_at = ctx.now()
+                en.walk_step += 1
+            else:
+                o.type = 'market'
+                en.walk_step = self.cfg.exit_walk_steps + 1   # the last step: no more walking
         o.tag = 'ai:' + self.cfg.name
         o.decision = [('trader', self.cfg.name), ('exit', why), ('method', en.method), ('entry_order', str(en.order_id)),
                       ('entry_net', money_text(en.entry_net)), ('left_to_expire', left)]
+        if o.type == 'limit':
+            o.decision.append(('walk_step', str(en.walk_step)))
         en.exit_order = ctx.submit(o)
         x = ctx.order(en.exit_order)
         en.closing = x is not None and x.state != OrderState.REJECTED
-        self.append('decisions.jsonl', njson.dump({'time': eastern_iso(ctx.now()), 'trader': self.cfg.name, 'exit': why,
-                                                   'entry_order': en.order_id, 'exit_order': en.exit_order,
-                                                   'state': x.state if x is not None else 'none',
-                                                   'reason': x.reason if x is not None else ''}))
+        if not en.closing:
+            en.walk_step = 0
+        rec = {'time': eastern_iso(ctx.now()), 'trader': self.cfg.name, 'exit': why, 'entry_order': en.order_id,
+               'exit_order': en.exit_order, 'state': x.state if x is not None else 'none', 'reason': x.reason if x is not None else ''}
+        if o.type == 'limit':
+            rec['limit'], rec['walk_step'] = o.limit / K_PRICE_SCALE, en.walk_step
+        self.append('decisions.jsonl', njson.dump(rec))
+
+    def _walk_limit(self, ctx, o, step):
+        """exit_style mid_walk: the limit of step `step` for an exit order (single: the price; combo: the net), None when
+        a leg has no two-sided quote (the exit then goes at market)."""
+        n, tick = max(1, self.cfg.exit_walk_steps), 100   # tick: $0.01
+        mid = far = 0   # single: the price; combo: the net, debit > 0
+        for l in o.legs or [OrderLegSpec(o.contract, o.intent, 1)]:
+            q = ctx.quote(l.contract)
+            if q is None or q.bid <= 0 or q.ask <= 0 or q.ask < q.bid:
+                return None
+            buy = l.intent in ('BTO', 'BTC')
+            sign = 1 if buy or not o.legs else -1
+            mid += _cdiv(sign * (q.bid + q.ask), 2) * l.ratio
+            far += sign * (q.ask if buy else q.bid) * l.ratio
+        v = mid + _cdiv((far - mid) * step, n)
+        if not o.legs:   # a sale rounds down, a buy up: toward the fill
+            v = _cdiv(v + tick - 1, tick) * tick if o.intent in ('BTO', 'BTC') else _cdiv(v, tick) * tick
+            return v if v > 0 else None
+        v = (v + tick - 1) // tick * tick if v >= 0 else -(-v // tick * tick)   # up toward the far side
+        return v if v != 0 else None
 
     def manage(self, ctx):
-        today = days_from_civil(utc_to_eastern_date(ctx.now())[0])
+        day, sod = utc_to_eastern_date(ctx.now())
+        today = days_from_civil(day)
+        # flat_by (12/14/2026): no entry is held past this time of the day (an early close: 15 minutes before it at the
+        # latest); before the open nothing is closed
+        flat_close = (self.cfg.flat_by_min >= 0 and sod >= 9 * 3600 + 30 * 60 and
+                      sod >= min(self.cfg.flat_by_min, market_close_minute(day) - 15) * 60)
         for en in self.entries:
             o = ctx.order(en.order_id)
             if en.closing:
+                # An exit order that ended unfilled (a DAY order at the close, a leg with no bid): try again
                 x = ctx.order(en.exit_order) if en.exit_order else None
+                if (x is not None and working(x.state) and 0 < en.walk_step <= self.cfg.exit_walk_steps and
+                        ctx.now() - en.walk_at >= self.cfg.exit_walk_sec * K_NS_PER_SECOND):
+                    # exit_style mid_walk: the limit did not fill in exit_walk_sec; the next step's limit (the last: a
+                    # market order)
+                    ctx.cancel(en.exit_order)
+                    x = ctx.order(en.exit_order)
+                    if x is not None and not working(x.state) and x.filled < x.quantity:
+                        en.closing = False
+                        self.close_entry(ctx, en, en.closed_why)
+                    continue
                 if x is not None and not working(x.state) and x.state != OrderState.FILLED:
+                    en.closing, en.walk_step = False, 0
+                elif x is None and not en.stock and any(
+                        ctx.position(l.contract) != 0 and ctx.quote(l.contract) is not None and ctx.quote(l.contract).bid > 0
+                        for l in en.legs):
+                    # Closing with no order (every held leg was left to expire for want of a bid): a held leg has a bid
+                    # again, so the close is judged again instead of waiting forever
                     en.closing = False
                 else:
                     continue
+            days_left = min([9999] + [days_from_civil(l.contract.expiry) - today for l in en.legs])
+            expiry_close = days_left < 0 or (days_left == 0 and sod >= expiry_close_sec(day))
             if not en.restored and (o is None or o.filled == 0):
+                # Still waiting to fill at its close time (12/23/2026): cancelled, or it would be bought only to be closed
+                if o is not None and working(o.state) and (expiry_close or flat_close):
+                    ctx.cancel(en.order_id)
                 continue
             if en.entry_net == 0 and o is not None:
                 avg = o.average_price()
                 en.entry_net = avg if o.combo() else (avg if side_of(o.intent) == Side.BUY else -avg)
-            value, marked, days_left = 0, True, 9999
+            value, marked = 0, True
             if en.stock:   # shares: the stock's price (a short entry's value is the negative)
                 sp = ctx.spot(en.stock)
                 marked = sp is not None and sp > 0
                 sp = sp or 0
                 value = -sp if en.stock_intent == 'STO' else sp
+            quoted = True   # every option leg marked at a real, fresh two-sided quote (mid), not the model fallback
+            old = ''        # the legs marked at a stale quote
             for l in en.legs:
                 m = ctx.mark(l.contract)
                 if m.source == 'none':
                     marked = False
+                if m.source != 'mid':
+                    quoted = False
+                if m.source == 'stale':
+                    old += (' ' if old else '') + l.contract.to_compact()
                 value += (1 if l.intent == 'BTO' else -1) * m.price * l.ratio
-                days_left = min(days_left, days_from_civil(l.contract.expiry) - today)
             if not marked:
                 continue
+            if en.stock and ctx.stock_stale(en.stock):
+                quoted, old = False, en.stock
+            # Shown once each way in decisions.jsonl: a held entry whose quotes went stale has no working stop until they return
+            if old and not en.stale_logged:
+                self.append('decisions.jsonl', njson.dump({
+                    'time': eastern_iso(ctx.now()), 'trader': self.cfg.name, 'stale': old, 'entry_order': en.order_id,
+                    'state': 'waiting', 'reason': 'stale quote: take profit and stop wait for a fresh one'}))
+            elif not old and quoted and en.stale_logged:
+                self.append('decisions.jsonl', njson.dump({
+                    'time': eastern_iso(ctx.now()), 'trader': self.cfg.name, 'entry_order': en.order_id,
+                    'state': 'resumed', 'reason': 'fresh quotes again: take profit and stop judged'}))
+            if old:
+                en.stale_logged = True
+            elif quoted:
+                en.stale_logged = False
+            # The take profit and the stop are judged only on real quotes: a model price (no quote yet after a restart, or
+            # a one sided quote) is a guess (12/14/2026)
+            if not quoted and not expiry_close and not flat_close:
+                continue
+            if quoted:
+                en.deferred_logged = False
             en.last_value, en.valued = value, True
             if not en.opened:
                 en.opened = ctx.now()
-            base = abs(float(en.entry_net))
-            pnl = float(value - en.entry_net)
-            sod = utc_to_eastern_date(ctx.now())[1]
-            if days_left < 0 or (days_left == 0 and sod >= 15 * 3600 + 30 * 60):
+            # tp_sl_basis mid (12/14/2026): judged from the entry's mid net, so the half spread paid to enter is not
+            # counted as a loss toward the stop (nor as a gain needed toward the take profit)
+            ref = en.entry_net
+            if self.cfg.tp_sl_basis == 'mid' and en.entry_mid != 0 and (en.entry_mid > 0) == (en.entry_net > 0):
+                ref = en.entry_mid
+            base, pnl = abs(float(ref)), float(value - ref)
+            # credit_stop_max_ratio (12/14/2026): a credit entry's stop is at most that many times its take profit
+            sl_pct = en.stop_loss_pct
+            if self.cfg.credit_stop_max_ratio > 0 and en.entry_net < 0:
+                sl_pct = min(sl_pct, self.cfg.credit_stop_max_ratio * en.take_profit_pct)
+            if expiry_close:
                 self.close_entry(ctx, en, 'expiry day close')
+            elif flat_close:
+                self.close_entry(ctx, en, 'flat by ' + hhmm_text(self.cfg.flat_by_min))
             elif base > 0 and pnl >= en.take_profit_pct / 100.0 * base:
                 self.close_entry(ctx, en, 'take profit')
-            elif base > 0 and pnl <= -en.stop_loss_pct / 100.0 * base:
+            elif base > 0 and pnl <= -sl_pct / 100.0 * base:
                 self.close_entry(ctx, en, 'stop loss')
 
         def done(en):
@@ -926,7 +1223,7 @@ class AiTrader(Strategy):
 
     def restore_entries(self, ctx):
         """After a restart: the open entries rebuilt from journal.jsonl and decisions.jsonl."""
-        tpsl = {}
+        tpsl, mids = {}, {}   # mids: tp_sl_basis mid, the entry's mid net when it was submitted
         for line in njson.lines(self._path('decisions.jsonl')):
             d = njson.parse(line)
             if not isinstance(d, dict) or not isinstance(d.get('entries'), list):
@@ -936,6 +1233,8 @@ class AiTrader(Strategy):
                     shares = isinstance(e.get('stock'), str)   # a stock entry's defaults are 20 / 10
                     tpsl[e['order_id']] = (njson.value(e, 'take_profit_pct', 20.0 if shares else 50.0),
                                            njson.value(e, 'stop_loss_pct', 10.0 if shares else 50.0))
+                    if njson.is_num(e.get('entry_mid')):
+                        mids[e['order_id']] = int(njson.c_round(float(e['entry_mid']) * K_PRICE_SCALE))
         open_ = {}
         for line in njson.lines(self._path('journal.jsonl')):
             j = njson.parse(line)
@@ -988,6 +1287,7 @@ class AiTrader(Strategy):
                 continue
             if id in tpsl:
                 en.take_profit_pct, en.stop_loss_pct = tpsl[id]
+            en.entry_mid = mids.get(id, 0)
             open_[id] = en
         n = 0
         for id in sorted(open_):
@@ -1000,6 +1300,85 @@ class AiTrader(Strategy):
         if n:
             self.append('runs.log', '%s restored %d open entries from the journal (take profit / stop management resumes)' % (
                 eastern_iso(ctx.now()), n))
+
+    # ---- the premium budget (12/23/2026) ----
+    def load_premium(self):
+        """Every option purchase in the journal: the budget's memory across restarts."""
+        for line in njson.lines(self._path('journal.jsonl')):
+            if '"event": "fill"' not in line:
+                continue
+            j = njson.parse(line)
+            if (not isinstance(j, dict) or njson.value(j, 'event', '') != 'fill' or njson.value(j, 'stock', False) or
+                    njson.value(j, 'intent', '') != 'BTO' or not njson.is_num(j.get('price'))):
+                continue
+            p = self._paid.setdefault(njson.value(j, 'order_id', 0), [0, 0])
+            if not p[0]:
+                p[0] = njson.value(j, 'ts', 0)
+            p[1] += int(njson.c_round(float(j['price']) * K_PRICE_SCALE)) * 100 * njson.value(j, 'qty', 0)
+            if njson.is_num(j.get('fee')):
+                p[1] += int(njson.c_round(float(j['fee']) * K_PRICE_SCALE))
+
+    def premium(self, ctx):
+        """What was paid in the period of now, what is held and working."""
+        out = Premium()
+        s = self.session
+        if s is None:
+            return out
+        for id in sorted(s.orders):
+            o = s.orders[id]
+            if o.is_stock() or o.combo() or o.intent != Intent.BTO:
+                continue
+            if o.filled > 0:
+                p = self._paid.setdefault(id, [0, 0])
+                if not p[0]:
+                    p[0] = ctx.now()
+                p[1] = max(p[1], o.filled_value * 100 + o.fees)
+            if working(o.state):   # not filled yet: its whole cost is spoken for, in this period too
+                q = ctx.quote(o.contract)
+                px = o.limit if o.limit > 0 else q.ask if q is not None else 0
+                rest = px * 100 * o.remaining() + s.cfg.fees.fill_fee(o.remaining(), o.filled == 0)
+                out.period += rest
+                out.open += rest
+                out.last_buy = ctx.now()
+                if o.filled == 0:
+                    out.buys += 1
+        months = max(1, self.cfg.limits.premium_period_months)
+
+        def block(t):
+            d = utc_to_eastern_date(t)[0]
+            return d.year * 12 + (d.month - 1) // months * months
+        for t, paid in self._paid.values():
+            if block(t) == block(ctx.now()):
+                out.period += paid
+            out.buys += 1
+            out.last_buy = max(out.last_buy, t)
+        for p in s.positions():
+            if p.qty > 0 and p.instrument.startswith('O:'):
+                out.open += max(0, p.basis)
+        return out
+
+    def premium_refusal(self, ctx, o):
+        """'' or why `o` may not be sent."""
+        l = self.cfg.limits
+        budget = l.max_period_premium > 0 or l.max_open_premium > 0
+        if not budget and not l.long_options_only:
+            return ''
+        if o.stock or o.legs or o.intent in ('STO', 'BTC'):
+            return 'risk: ' + ('long_options_only' if l.long_options_only else 'a premium budget') + ': only single options are bought and sold'
+        if not budget or o.intent != 'BTO':
+            return ''
+        q = ctx.quote(o.contract)
+        px = o.limit if o.type == 'limit' else q.ask if q is not None else 0
+        if px <= 0:
+            return 'risk: no price to hold against the premium budget'
+        cost = px * 100 * o.quantity + self.session.cfg.fees.fill_fee(o.quantity, True)
+        p = self.premium(ctx)
+        if l.max_period_premium > 0 and p.period + cost > l.max_period_premium:
+            return 'risk: max_period_premium: %s > %s (paid in this period: %s)' % (
+                money_text(p.period + cost), money_text(l.max_period_premium), money_text(p.period))
+        if l.max_open_premium > 0 and p.open + cost > l.max_open_premium:
+            return 'risk: max_open_premium: %s > %s' % (money_text(p.open + cost), money_text(l.max_open_premium))
+        return ''
 
     def run_once(self, ctx):
         now = eastern_iso(ctx.now())
@@ -1017,10 +1396,14 @@ class AiTrader(Strategy):
         context = self.build_context(ctx)
         context['decision_file'] = dec_file
         self._write(os.path.join('context', 'run_%d.json' % self.runs), njson.dump(context, 1))
-        reply = self.model.decide(self.prompt, ctx_file, dec_file, os.path.join(self.folder, 'context'))
+        asked = ctx.now()   # the quotes the plan is made on
+        reply = self.model.decide(self.prompt_text(), ctx_file, dec_file, os.path.join(self.folder, 'context'))
+        # A live model run takes seconds to minutes: the clock moves on with it, so the quotes held are as old as they are.
+        # An order then waits in the session for the next poll instead of filling on a price from before the run
+        ctx.wall_now()
         mc = self.cfg.model
         self.append('runs.log', '%s run %d %s: %s\n%s' % (now, self.runs, mc.backend, 'ok' if reply.ok else reply.why, reply.log))
-        if reply.cost_usd > 0 or mc.backend != 'stub':
+        if reply.cost_usd > 0 or mc.backend not in ('stub', 'rules'):
             self.append('costs.jsonl', njson.dump({'time': now, 'run': self.runs, 'backend': mc.backend, 'model': mc.model,
                                                    'cost_usd': float(reply.cost_usd)}))
         rec = {'time': now, 'trader': self.cfg.name, 'run': self.runs, 'backend': mc.backend, 'model': mc.model,
@@ -1072,6 +1455,9 @@ class AiTrader(Strategy):
         reads = {}
         for u in context['underlyings']:
             reads[njson.value(u, 'symbol', '')] = u
+        # last_entry (12/14/2026): no new entries from this time of the day (exits and the plan's exits still run)
+        et_now, sod_now = utc_to_eastern_date(ctx.now())
+        late = self.cfg.last_entry_min >= 0 and sod_now >= self.cfg.last_entry_min * 60
         for e in plan['entries'] if isinstance(plan.get('entries'), list) else []:
             out = dict(e) if isinstance(e, dict) else e
             o = OrderSubmit()
@@ -1098,9 +1484,16 @@ class AiTrader(Strategy):
                     o.decision = [('trader', self.cfg.name), ('backend', mc.backend), ('model', mc.model), ('run', str(self.runs)),
                                   ('method', method_of(reason)), ('reason', reason),
                                   ('spot', njson.dump(u['spot']) if 'spot' in u else ''), ('context_file', ctx_file)]
-                    bad = risk_check(self.cfg.limits, o, self.session, self.day)
+                    bad = risk_check(self.cfg.limits, o, self.session, self.day) or self.premium_refusal(ctx, o)
                     if bad:
                         bad = 'risk: ' + bad
+                    elif inn in ('BTO', 'STO'):
+                        if late:
+                            bad = 'no new entries from ' + hhmm_text(self.cfg.last_entry_min) + ' (last_entry)'
+                        elif ctx.stock_stale(t):
+                            bad = 'stale quote ' + t
+                        elif self.draining:
+                            bad = 'the core is draining: no new entries'
                 if bad:
                     out['status'], out['why'] = 'refused', bad
                 else:
@@ -1148,9 +1541,25 @@ class AiTrader(Strategy):
                               ('call_put_ratio', njson.dump(rd.get('call_put_ratio')) if 'read' in u else ''),
                               ('near_tag', njson.value(rd, 'near_tag', '') if 'read' in u else ''),
                               ('context_file', ctx_file)]
-                bad = risk_check(self.cfg.limits, o, self.session, self.day)
+                bad = risk_check(self.cfg.limits, o, self.session, self.day) or self.premium_refusal(ctx, o)
                 if bad:
                     bad = 'risk: ' + bad
+                elif late:
+                    bad = 'no new entries from ' + hhmm_text(self.cfg.last_entry_min) + ' (last_entry)'
+                elif self.draining:
+                    bad = 'the core is draining: no new entries'
+                for l in o.legs or [OrderLegSpec(o.contract, o.intent, 1)]:
+                    if bad or l.intent not in ('BTO', 'STO'):
+                        continue
+                    # manage() would close it at once ("expiry day close"): the spread and two fees for nothing (12/22/2026)
+                    days = days_from_civil(l.contract.expiry) - days_from_civil(et_now)
+                    q = ctx.quote(l.contract)
+                    if days < 0:
+                        bad = 'expired: ' + l.contract.to_compact()
+                    elif days == 0 and sod_now >= expiry_close_sec(et_now):
+                        bad = '%s expires today, after the expiry close time (%s)' % (l.contract.to_compact(), hhmm_text(expiry_close_sec(et_now) // 60))
+                    elif q is not None and ctx.stale_at(q, asked):
+                        bad = 'stale quote %s %ds' % (l.contract.to_compact(), _cdiv(asked - q.ts, K_NS_PER_SECOND))
             if bad:
                 out['status'], out['why'] = 'refused', bad
             else:
@@ -1161,7 +1570,18 @@ class AiTrader(Strategy):
                 if ord_ is not None and ord_.state == OrderState.REJECTED:
                     out['why'] = ord_.reason
                 else:
-                    self.entries.append(Entry(legs=list(o.legs) if o.legs else [OrderLegSpec(o.contract, o.intent, 1)], qty=o.quantity,
+                    # The legs' mid net now (debit > 0), for tp_sl_basis mid; kept in the decision so a restart has it
+                    legs = list(o.legs) if o.legs else [OrderLegSpec(o.contract, o.intent, 1)]
+                    mid = 0
+                    for l in legs:
+                        q = ctx.quote(l.contract)
+                        if q is None or q.bid <= 0 or q.ask <= 0 or ctx.stale(q):
+                            mid = 0
+                            break
+                        mid += _cdiv((1 if l.intent in ('BTO', 'BTC') else -1) * (q.bid + q.ask), 2) * l.ratio
+                    if mid != 0:
+                        out['entry_mid'] = mid / K_PRICE_SCALE
+                    self.entries.append(Entry(legs=legs, qty=o.quantity, entry_mid=mid,
                                               take_profit_pct=njson.value(e, 'take_profit_pct', 50.0),
                                               stop_loss_pct=njson.value(e, 'stop_loss_pct', 50.0), order_id=id,
                                               method=method_of(njson.value(e, 'reason', ''))))

@@ -38,6 +38,7 @@ NOT FINANCIAL ADVICE: for data analysis only; see NOTICE.
 #ifndef OOA_STORE_CHAIN_STORE_H
 #define OOA_STORE_CHAIN_STORE_H
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -79,6 +80,16 @@ private:
 
 // Import every record of a source; returns the number imported (-1 on a source or store error, with why)
 std::int64_t import_source(MarketDataSource &src, ChainStore &store, std::string *error = nullptr);
+
+// The replication of the day being recorded (automate/ooa_db_backup.sh) ships quotes.gxd alone: it only grows, one block
+// per record. Every whole record of a quotes.gxd, read from the file itself (no index needed); a last, half-shipped one
+// is left out. -1: not a store's quotes.gxd, or a block in the middle is damaged (`why`)
+std::int64_t scan_quotes(const std::string &quotes_gxd, const std::function<bool(const MarketRecord &)> &each,
+                         std::string *error = nullptr);
+// A new store in dir (which must not hold one) from one or more quotes.gxd: the first one's records in their order, then
+// every record of the next ones the store does not have yet (a record held twice in one file stays twice).
+// The number of records, -1 on an error.
+std::int64_t rebuild_store(const std::vector<std::string> &quotes, const std::string &dir, std::string *error = nullptr);
 
 class DbReplaySource : public MarketDataSource {
 public:

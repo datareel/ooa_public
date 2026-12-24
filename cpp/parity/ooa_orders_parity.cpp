@@ -94,6 +94,7 @@ static FillConfig cfg_of(const std::string &s) {
   c.min_open_interest = std::stoll(a[3]);
   c.min_volume = std::stoll(a[4]);
   c.unknown_passes = a[5] == "1";
+  c.combo_payoff_cap = a.size() > 6 && a[6] == "1";
   return c;
 }
 
@@ -118,6 +119,10 @@ int main() {
       o << c.fills << "," << c.net << "," << c.why_not << "[";
       for(Price p : c.leg_prices) o << p << ",";
       o << "]";
+    } else if(f[1] == "range") {
+      Price lo = 0, hi = 0;
+      if(combo_payoff_range(order_of(f[2]), lo, hi)) o << lo << "," << hi;
+      else o << "none";
     } else if(f[1] == "stop") {
       o << stop_triggered(order_of(f[2]), quote_of(f[3]));
     } else if(f[1] == "floor") {

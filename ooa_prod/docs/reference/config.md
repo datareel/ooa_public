@@ -23,7 +23,25 @@ Every file and environment variable OOA reads, with its keys and defaults. Comma
 | `OOA_EPDB_AUTH_TOOL` | on the `PATH` | the key store | EPDB's `epdb_auth_tool` |
 | `OOA_DRSECRETS_AI_GROUPS` | none | `ooa_cores.sh host`, `ooa_ai_traders.sh live` | the `$DRSECRETS` groups that load the AI cores' `key_env` keys (e.g. `gemini`) |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | the `api` backend | another endpoint (a test server) |
+| `OOA_CORES` | `$OOA_DATA/cores` | `ooa_cores.sh`, `ooa_site_publish.sh` | the cores folder ([../cores.md](../cores.md)) |
+| `OOA_KEYS_REFRESH` | `automate/ooa_keys_refresh.sh` (set by `ooa_cores.sh host`) | the cores host | the program `reload-keys` reads a key from again; without it the key store |
+| `OSA_DATA` | `~/osa_data` | the cores host, the AI context | OSA's data folder (bars, open interest, ideas) |
+| `OSA_REPO` | `~/git/osa_prod` | `ooa_osa_news.sh` | the checkout whose `automate/osa_news.sh feed` is read |
+| `OOA_OSA_NEWS_DATA`, `OOA_OSA_NEWS_VAR` | none; `OSA_V2_DATA` | `ooa_osa_news.sh` | the folder with OSA's news items, and the variable that passes it to OSA's reader; without the folder OSA's own is read. `OSA_DATA` is passed too when it has a news store |
+| `OOA_NEWS` | 1 | `ooa_cores.sh host` | 0: no news beside the host |
+| `OOA_NEWS_EVERY`, `OOA_NEWS_SYMBOLS` | 120; SPY,QQQ,IWM,DIA (the host asks for `ALL`) | `ooa_cores.sh host`, `ooa_osa_news.sh` | seconds between news reads; the symbols |
+| `OOA_STANDALONE` | off | `ooa_cores.sh host`, `ooa cores host` | 1: no OSA on this node ([../standalone.md](../standalone.md)) |
+| `OOA_OI_EVERY` | 21600 | `ooa_standalone_feeds.py` | seconds between open interest reads, standalone |
+| `OOA_SITE_PUBLISH`, `OOA_SITE_EVERY` | 1; 300 | `ooa_cores.sh host`, `ooa_site_publish.sh` | the website export beside the host; its interval in seconds |
+| `OOA_UPLOAD` | 0 | `ooa_site_publish.sh` | 1: upload the exports (only on the node that trades; [../website.md](../website.md)). The script's header lists the other `OOA_UPLOAD_*` settings and their defaults |
+| `OOA_PACE_MS` | 20 | `ooa_cores.sh demo` | the demo's pace |
+| `DRTRADE_GATE` | osa_prod `automate/drtrade_node_gate.sh` | the cron lines | the script that says which node runs OOA |
+| `OOA_BACKUP_SSH` | plain `ssh` | `ooa_db_backup.sh` | the command that reaches the backup node ([../manager.md](../manager.md#replication-of-the-option-quote-database)) |
+| `OOA_BACKUP_HOST`, `OOA_BACKUP_DATA`, `BWLIMIT` | set by the manager from `backup_host`; `ooa_data` there; 4000 | `ooa_db_backup.sh` | the backup's ssh name, its data folder, KiB/s for the closed days |
 | `XDG_DATA_HOME` | `~/.local/share` | `ooa_desktop_files.sh` | where the menu entries and icon go |
+
+`~/.config/ooa/ooa.env` holds these settings for the process manager, the cores host and the website publisher (never a
+key).
 
 CMake cache variables: `OOA_WX_CONFIG` (the static wxWidgets' `wx-config`; default
 `~/3plibs/wxWidgets-3.3.4_epdb_rhel<N>/bin/wx-config`) and `OOA_BIN_DIR` (default `cpp/bin`).

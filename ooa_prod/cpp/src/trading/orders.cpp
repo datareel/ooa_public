@@ -134,6 +134,32 @@ bool stop_triggered(const Order &o, const QuoteUpdate &q) {
   return q.bid > 0 && q.bid <= o.stop;
 }
 
+bool combo_payoff_range(const Order &o, Price &lo, Price &hi) {
+  if(o.legs.size() < 2) return false;
+  const OccSymbol &f = o.legs.front().contract;
+  std::vector<Price> points = {0};
+  std::int64_t slope = 0;   // the payoff's slope above the highest strike: the calls bought less the calls sold
+  for(const OrderLeg &l : o.legs) {
+    if(l.contract.root != f.root || !(l.contract.expiry == f.expiry)) return false;
+    points.push_back(l.contract.strike_milli * 10);
+    if(l.contract.right == OptionRight::Call) slope += (side_of(l.intent) == Side::Buy ? 1 : -1) * l.ratio;
+  }
+  if(slope != 0) return false;
+  bool first = true;
+  for(Price s : points) {
+    Price v = 0;
+    for(const OrderLeg &l : o.legs) {
+      Price k = l.contract.strike_milli * 10;
+      Price intrinsic = l.contract.right == OptionRight::Call ? std::max<Price>(s - k, 0) : std::max<Price>(k - s, 0);
+      v += (side_of(l.intent) == Side::Buy ? 1 : -1) * intrinsic * l.ratio;
+    }
+    if(first || v < lo) lo = v;
+    if(first || v > hi) hi = v;
+    first = false;
+  }
+  return true;
+}
+
 ComboFill simulate_combo(const Order &o, const std::vector<const QuoteUpdate *> &quotes, const FillConfig &cfg) {
   ComboFill f;
   const Price slip = cfg.slippage_ticks * cfg.tick;
@@ -165,6 +191,23 @@ ComboFill simulate_combo(const Order &o, const std::vector<const QuoteUpdate *> 
     }
     f.leg_prices.push_back(px);
     f.net += (buy ? 1 : -1) * px * l.ratio;
+  }
+  Price lo = 0, hi = 0;
+  if(cfg.combo_payoff_cap && combo_payoff_range(o, lo, hi) && (f.net < lo || f.net > hi)) {
+    // Held inside the payoff range: the difference goes to one leg, a sold leg's price up (net lower) or a bought
+    // leg's price down (net higher), so every leg price stays above zero
+    Price want = std::min(std::max(f.net, lo), hi), d = want - f.net;
+    bool done = false;
+    for(std::size_t i = 0; i < o.legs.size() && !done; i++) {
+      const OrderLeg &l = o.legs[i];
+      bool buy = side_of(l.intent) == Side::Buy;
+      if(d < 0 && !buy) f.leg_prices[i] += (-d) / l.ratio, done = true;   // receive more for the sold leg
+      else if(d > 0 && buy) f.leg_prices[i] += d / l.ratio, done = true;  // a bought leg costs more (net up to lo)
+    }
+    if(done) {
+      f.net = 0;
+      for(std::size_t i = 0; i < o.legs.size(); i++) f.net += (side_of(o.legs[i].intent) == Side::Buy ? 1 : -1) * f.leg_prices[i] * o.legs[i].ratio;
+    }
   }
   if(o.working_type() == OrderType::Limit && f.net > o.limit) {
     f.why_not = "net " + std::to_string(f.net) + " worse than limit";

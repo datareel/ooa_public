@@ -13,7 +13,7 @@ from typing import List, Tuple
 
 from ..core.event_queue import Side
 from ..core.money import parse_money
-from ..core.occ import OccSymbol
+from ..core.occ import OccSymbol, OptionRight
 
 
 class OrderState:
@@ -149,6 +149,11 @@ class FillConfig:
     min_open_interest: int = 0
     min_volume: int = 0
     unknown_passes: bool = False
+    # 12/14/2026 (off: legacy): a multi-leg order on one underlying and one expiry whose payoff at expiry is bounded
+    # (a vertical, an iron condor, a butterfly) fills at a net inside that payoff range: a market order closing a
+    # $5 wide credit spread never pays more than $5, one selling a debit spread never pays to sell it. Each leg still
+    # fills at its far side; the difference goes to one leg's price. Real combo books quote inside this range.
+    combo_payoff_cap: bool = False
 
 
 @dataclass
@@ -186,6 +191,32 @@ def stop_triggered(o, q):
     return q.bid > 0 and q.bid <= o.stop
 
 
+def combo_payoff_range(o):
+    """(lo, hi), the payoff range at expiry (per share, the order's buy side: debit > 0) of a multi-leg order on one
+    root and one expiry; None when the legs differ in root or expiry or the payoff is unbounded."""
+    if len(o.legs) < 2:
+        return None
+    first = o.legs[0].contract
+    points, slope = [0], 0   # slope: the payoff's above the highest strike, the calls bought less the calls sold
+    for l in o.legs:
+        if l.contract.root != first.root or l.contract.expiry != first.expiry:
+            return None
+        points.append(l.contract.strike_milli * 10)
+        if l.contract.right == OptionRight.CALL:
+            slope += (1 if side_of(l.intent) == Side.BUY else -1) * l.ratio
+    if slope != 0:
+        return None
+    vals = []
+    for s in points:
+        v = 0
+        for l in o.legs:
+            k = l.contract.strike_milli * 10
+            intrinsic = max(s - k, 0) if l.contract.right == OptionRight.CALL else max(k - s, 0)
+            v += (1 if side_of(l.intent) == Side.BUY else -1) * intrinsic * l.ratio
+        vals.append(v)
+    return min(vals), max(vals)
+
+
 def simulate_combo(o, quotes, cfg):
     """quotes: one per leg, in leg order (None = no quote)."""
     f = ComboFill()
@@ -212,6 +243,17 @@ def simulate_combo(o, quotes, cfg):
             return f
         f.leg_prices.append(px)
         f.net += (1 if buy else -1) * px * l.ratio
+    rng = combo_payoff_range(o) if cfg.combo_payoff_cap else None
+    if rng is not None and (f.net < rng[0] or f.net > rng[1]):
+        # Held inside the payoff range: the difference goes to one leg, a sold leg's price up (net lower) or a bought
+        # leg's price up (net higher), so every leg price stays above zero
+        d = min(max(f.net, rng[0]), rng[1]) - f.net
+        for i, l in enumerate(o.legs):
+            buy = side_of(l.intent) == Side.BUY
+            if buy == (d > 0):
+                f.leg_prices[i] += abs(d) // l.ratio
+                f.net = sum((1 if side_of(x.intent) == Side.BUY else -1) * px * x.ratio for x, px in zip(o.legs, f.leg_prices))
+                break
     if o.working_type() == OrderType.LIMIT and f.net > o.limit:
         f.why_not = 'net %d worse than limit' % f.net
         f.leg_prices = []

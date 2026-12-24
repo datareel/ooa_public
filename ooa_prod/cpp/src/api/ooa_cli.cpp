@@ -43,7 +43,8 @@ NOT FINANCIAL ADVICE: for data analysis only; see NOTICE.
 //   ooa recover --journal FILE                          rebuild the books from a journal, check the last snapshot
 //   ooa live    --underlyings SPY,QQQ --journal FILE [--resume] [--record FILE.csv] [--feed indicative|opra]
 //               [--poll-seconds 15] [--polls N] [--minutes M] [--api-port P] [--web DIR] [--oi FILE.json]
-//               [--smoke] [--account cash|margin] [--cash N] [--fees FILE] [--strike-pct 15]
+//               [--smoke] [--account cash|margin] [--cash N] [--fees FILE] [--strike-pct 15] [--max-quote-age-sec 60]
+//               --max-quote-age-sec: no fill, take profit or stop on an older option quote (0: off; also traders live, cores host)
 //               --strike-pct: option snapshots for strikes within +/- this percent of the underlying (0: all)
 //               live paper trading on Alpaca snapshots (keys from APCA_API_KEY_ID / APCA_API_SECRET_KEY, else
 //               OOA's encrypted keys database; never printed). --smoke places one virtual BTO and one STC of a near-the-money call to check fills.
@@ -93,10 +94,13 @@ NOT FINANCIAL ADVICE: for data analysis only; see NOTICE.
 #include "market_data.h"
 #include "nlohmann/json.hpp"
 #include "ai_trader.h"
+#include "core_manifest.h"
 #include "cores.h"
+#include "host_settings.h"
 #include "alpaca.h"
 #include "http_api.h"
 #include "key_source.h"
+#include "sysutil.h"
 #include "keys_cmd.h"
 #include "oi_import.h"
 #include "options_activity.h"
@@ -221,6 +225,30 @@ int cmd_import(const Args &a) {
   if(n < 0) return fail(err);
   std::cout << "imported " << n << " records (store now " << store.count() << ")\n";
   return 0;
+}
+
+// db count --db DIR: the records in quotes.gxd and in the indexes; db rebuild --from A[,B] --db NEWDIR (chain_store.h)
+int cmd_db(const Args &a) {
+  const std::string what = a.pos.empty() ? "" : a.pos[0];
+  std::string err;
+  if(!a.has("db") || (what != "count" && what != "rebuild") || (what == "rebuild" && !a.has("from")))
+    return fail("db count --db DIR | db rebuild --from QUOTES.GXD[,QUOTES.GXD] --db NEWDIR");
+  if(what == "rebuild") {
+    std::vector<std::string> from;
+    std::stringstream ss(a.get("from"));
+    for(std::string x; std::getline(ss, x, ',');)
+      if(!x.empty()) from.push_back(x);
+    const std::int64_t n = rebuild_store(from, a.get("db"), &err);
+    if(n < 0) return fail(err);
+    std::cout << n << " records\n";
+    return 0;
+  }
+  const std::int64_t n = scan_quotes(a.get("db") + "/quotes.gxd", [](const MarketRecord &) { return true; }, &err);
+  if(n < 0) return fail(err);
+  ChainStore store;
+  if(!store.open(a.get("db"), false, &err)) return fail(err);
+  std::cout << n << " records, " << store.count() << " in the index\n";
+  return n == store.count() ? 0 : 1;
 }
 
 void print_record(const MarketRecord &r) {
@@ -615,6 +643,31 @@ std::string load_prompt(const Args &a) {
   return ss.str();
 }
 
+// --max-quote-age-sec N (default 60, 0: off): the live commands' oldest quote to fill, mark or judge a stop on, and
+// when the poller says a name's option quotes went stale; stock prices (OSA's minute bars) get 3 times as long
+void live_quote_age(const Args &a, SessionConfig &cfg, AlpacaConfig &ac) {
+  cfg.max_quote_age_sec = std::max(0, std::atoi(a.get("max-quote-age-sec", "60").c_str()));
+  cfg.max_stock_age_sec = 3 * cfg.max_quote_age_sec;
+  ac.stale_after_sec = cfg.max_quote_age_sec;
+}
+
+std::string read_file(const std::string &path) {
+  std::ifstream in(path);
+  std::stringstream ss;
+  if(in) ss << in.rdbuf();
+  return ss.str();
+}
+
+// The poller's part of the host's settings
+void poll_settings(const HostSettings &h, AlpacaConfig &ac) {
+  ac.feed = h.feed;
+  ac.poll_seconds = h.poll_seconds;
+  ac.strike_pct = h.strike_pct;
+  ac.stale_after_sec = h.max_quote_age_sec;
+  ac.request_poll_seconds = h.request_poll_seconds;
+  ac.request_strike_pct = h.request_strike_pct;
+}
+
 int cmd_traders(const Args &a) {
   std::string sub = a.pos.empty() ? "" : a.pos[0];
   if(sub == "scoreboard") {
@@ -679,6 +732,7 @@ int cmd_traders(const Args &a) {
   ac.strike_pct = std::max(0.0, std::atof(a.get("strike-pct", "15").c_str()));   // 0: every strike
   ac.max_polls = std::atoi(a.get("polls", "0").c_str());
   if(!alpaca_keys_present(ac)) return fail("Alpaca keys are not set (APCA_API_KEY_ID / APCA_API_SECRET_KEY, or the alpaca record of OOA's keys database: ooa keys source)");
+  live_quote_age(a, base, ac);
   AlpacaLiveSource src(ac, datareel_https_get(10), [] { return SimClock::system_wall(); });
   std::vector<const AiTraderConfig *> on;
   for(const auto &t : traders)
@@ -756,9 +810,31 @@ int cores_host(const Args &a, const std::string &root) {
   if(lock_fd < 0 || ::flock(lock_fd, LOCK_EX | LOCK_NB) != 0) return fail("another cores host runs on " + root);
   SessionConfig base;
   std::string err;
-  if(a.has("fees") && !base.fees.load(a.get("fees"), &err)) return fail(err);
-  std::string prompt = load_prompt(a);
-  int rescan_sec = std::max(1, std::atoi(a.get("rescan-sec", "5").c_str()));
+  // The settings a person may change while it runs: the command line's, then <root>/host_settings.json over them
+  HostSettings start;
+  start.feed = a.get("feed", "opra");
+  start.poll_seconds = std::max(1, std::atoi(a.get("poll-seconds", "15").c_str()));
+  start.strike_pct = std::max(0.0, std::atof(a.get("strike-pct", "15").c_str()));   // 0: every strike
+  start.max_quote_age_sec = std::max(0, std::atoi(a.get("max-quote-age-sec", "60").c_str()));
+  start.fees = a.get("fees");
+  start.prompt = a.get("prompt");
+  start.rescan_sec = std::max(1, std::atoi(a.get("rescan-sec", "5").c_str()));
+  start.snapshot_sec = std::max(0, std::atoi(a.get("snapshot-sec", "300").c_str()));
+  start.request_poll_seconds = std::max(1, std::atoi(a.get("request-poll-seconds", "240").c_str()));
+  start.request_strike_pct = std::max(0.0, std::atof(a.get("request-strike-pct", "0").c_str()));   // 0: every strike
+  start.request_ttl_min = std::max(1, std::atoi(a.get("request-ttl-min", "45").c_str()));
+  start.db_keep_days = std::max(1, std::atoi(a.get("db-keep-days", "90").c_str()));
+  start.db_min_free_gb = std::max(0.0, std::atof(a.get("db-min-free-gb", "50").c_str()));
+  HostSettings hs = start;
+  const std::string hs_path = host_settings_path(root);
+  std::string hs_text = read_file(hs_path), hs_note;   // the file as read last
+  if(!hs_text.empty()) {
+    hs_note = read_host_settings(nlohmann::json::parse(hs_text, nullptr, false), start, hs);
+    if(!hs_note.empty()) hs_note = "host_settings.json refused, the start values are used: " + hs_note;
+  }
+  if(!hs.fees.empty() && !base.fees.load(hs.fees, &err)) return fail(err);
+  auto prompt_of = [&](const HostSettings &h) { return h.prompt.empty() ? load_prompt(a) : read_file(h.prompt); };
+  std::string prompt = prompt_of(hs);
   int minutes = std::atoi(a.get("minutes", "0").c_str());
   int pace_ms = std::max(0, std::atoi(a.get("pace-ms", "0").c_str()));
   std::atomic<Timestamp> last_ts{0};
@@ -783,9 +859,9 @@ int cores_host(const Args &a, const std::string &root) {
     if(have_first) last_ts = first.ts;
   } else {
     base.live = true;
-    ac.feed = a.get("feed", "opra");
-    ac.poll_seconds = std::max(1, std::atoi(a.get("poll-seconds", "15").c_str()));
-    ac.strike_pct = std::max(0.0, std::atof(a.get("strike-pct", "15").c_str()));   // 0: every strike
+    base.max_quote_age_sec = hs.max_quote_age_sec;
+    base.max_stock_age_sec = 3 * hs.max_quote_age_sec;   // as live_quote_age()
+    poll_settings(hs, ac);
     ac.max_polls = std::atoi(a.get("polls", "0").c_str());
     if(!alpaca_keys_present(ac)) return fail("Alpaca keys are not set (APCA_API_KEY_ID / APCA_API_SECRET_KEY, or the alpaca record of OOA's keys database: ooa keys source)");
   }
@@ -796,6 +872,13 @@ int cores_host(const Args &a, const std::string &root) {
   auto report = [](const std::vector<CoreHost::Change> &cs) {
     for(const auto &c : cs) std::cout << c.core << " " << c.action << (c.detail.empty() ? "" : ": " + c.detail) << "\n" << std::flush;
   };
+  // A change of the host itself, said as a core's is
+  auto host_change = [&](const std::string &action, const std::string &detail, const nlohmann::json &settings = nlohmann::json()) {
+    CoreHost::Change c{"(host)", action, detail, settings};
+    host.log(c);
+    report({c});
+  };
+  if(!hs_note.empty()) host_change("refused", hs_note);
   report(host.rescan());
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
@@ -816,8 +899,8 @@ int cores_host(const Args &a, const std::string &root) {
   // --db-min-free-gb 50
   RecorderConfig rc;
   rc.dir = a.get("db", (std::filesystem::path(root).parent_path() / "db").string());
-  rc.keep_days = std::max(1, std::atoi(a.get("db-keep-days", "90").c_str()));
-  rc.min_free_gb = std::max(0.0, std::atof(a.get("db-min-free-gb", "50").c_str()));
+  rc.keep_days = hs.db_keep_days;
+  rc.min_free_gb = hs.db_min_free_gb;
   std::unique_ptr<QuoteRecorder> recorder;
   if(!replay && rc.dir != "off") recorder.reset(new QuoteRecorder(rc));
   std::string recorder_note;
@@ -830,7 +913,6 @@ int cores_host(const Args &a, const std::string &root) {
   // --request-poll-seconds 240, with every strike, --request-strike-pct 0; a request file not rewritten for
   // --request-ttl-min 45 minutes is dropped, so a caller that stopped asking costs nothing)
   const std::size_t kMaxPolled = 80;
-  const int request_ttl_min = std::max(1, std::atoi(a.get("request-ttl-min", "45").c_str()));
   std::set<std::string> requested;   // the last polled() call's requested names (not a core's own)
   std::vector<std::string> osa_watch_last;   // the names last written to OSA's extra_symbols.txt
   auto polled = [&]() {
@@ -844,7 +926,7 @@ int cores_host(const Args &a, const std::string &root) {
       if(e.path().extension() != ".txt") continue;
       std::error_code tec;
       auto mt = std::filesystem::last_write_time(e.path(), tec);
-      if(tec || now_ft - mt > std::chrono::minutes(request_ttl_min)) continue;   // stale: the caller stopped asking
+      if(tec || now_ft - mt > std::chrono::minutes(hs.request_ttl_min)) continue;   // stale: the caller stopped asking
       files.push_back(e.path().string());
     }
     std::sort(files.begin(), files.end());
@@ -895,8 +977,6 @@ int cores_host(const Args &a, const std::string &root) {
     if(ac.osa_bars_dir == "off" || standalone) ac.osa_bars_dir.clear();
     // The shared options feed for OSA (--shared-feed DIR, default <data>/feed/options; off: none)
     ac.shared_dir = shared_dir;
-    ac.request_poll_seconds = std::max(1, std::atoi(a.get("request-poll-seconds", "240").c_str()));
-    ac.request_strike_pct = std::max(0.0, std::atof(a.get("request-strike-pct", "0").c_str()));   // 0: every strike
     live.reset(new AlpacaLiveSource(ac, datareel_https_get(10), [] { return SimClock::system_wall(); }));
     live->set_requested(requested);
     load_oi(ac.underlyings);
@@ -904,36 +984,132 @@ int cores_host(const Args &a, const std::string &root) {
     feeder = std::thread([&] {
       MarketRecord r;
       while(live->next(r)) {
-        if(!shared_dir.empty()) activity.observe(r);   // unusual options activity for OSA
+        if(!shared_dir.empty() && !r.far) activity.observe(r);   // unusual options activity for OSA
         if(recorder) recorder->observe(r);
         host.feed(r);
       }
       feed_done = true;
     });
   }
-  std::cout << "cores host on " << root << " (pid " << ::getpid() << "): rescans every " << rescan_sec
+  std::cout << "cores host on " << root << " (pid " << ::getpid() << "): rescans every " << hs.rescan_sec
             << "s, SIGHUP rescans now, SIGINT / SIGTERM stops\n" << std::flush;
   auto end = std::chrono::steady_clock::now() + std::chrono::minutes(minutes > 0 ? minutes : 100000000);
-  auto next_scan = std::chrono::steady_clock::now() + std::chrono::seconds(rescan_sec);
+  auto next_scan = std::chrono::steady_clock::now() + std::chrono::seconds(hs.rescan_sec);
   // Live: a snapshot of every core's books every --snapshot-sec (default 300, the website's publish interval; 0: off),
   // so the site's account, positions and equity follow the day, not only the last close (12/04/2026)
-  const int snapshot_sec = std::max(0, std::atoi(a.get("snapshot-sec", "300").c_str()));
-  auto next_snapshot = std::chrono::steady_clock::now() + std::chrono::seconds(snapshot_sec);
+  auto next_snapshot = std::chrono::steady_clock::now() + std::chrono::seconds(hs.snapshot_sec);
+  // host_settings.json when it changed: checked whole, then applied between two polls and between the cores' decisions
+  auto change_settings = [&] {
+    std::string now_text = read_file(hs_path), now_prompt;
+    if(now_text == hs_text) {
+      now_prompt = prompt_of(hs);   // the instructions' own file may have been edited
+      if(!now_prompt.empty() && now_prompt != prompt) {
+        prompt = now_prompt;
+        host.set_shared(base, prompt);
+        host_change("updated", "the AI instructions file changed: used from each core's next run");
+      }
+      return;
+    }
+    hs_text = now_text;
+    HostSettings next;
+    const nlohmann::json j = now_text.empty() ? nlohmann::json::object() : nlohmann::json::parse(now_text, nullptr, false);
+    std::string bad = read_host_settings(j, start, next);
+    if(bad.empty()) bad = host_settings_refusal(hs, next, j);
+    SessionConfig b = base;
+    if(bad.empty()) {
+      b.fees = FeeSchedule();
+      if(!next.fees.empty()) b.fees.load(next.fees, &bad);
+      now_prompt = prompt_of(next);
+      if(bad.empty() && now_prompt.empty()) bad = "the AI instructions file is empty";
+    }
+    if(!bad.empty()) {
+      host_change("refused", "host_settings.json: " + bad + "; the host runs on with its settings");
+      return;
+    }
+    const nlohmann::json diff = manifest_diff(host_settings_json(hs), host_settings_json(next));
+    if(diff.empty()) return;
+    const bool looser = hs.max_quote_age_sec > 0 && (next.max_quote_age_sec == 0 || next.max_quote_age_sec > hs.max_quote_age_sec);
+    if(live) {
+      b.max_quote_age_sec = next.max_quote_age_sec;
+      b.max_stock_age_sec = 3 * next.max_quote_age_sec;
+      AlpacaConfig p;
+      poll_settings(next, p);
+      live->set_poll_settings(p);
+    }
+    if(recorder) recorder->set_keep(next.db_keep_days, next.db_min_free_gb);
+    hs = next;
+    base = b;
+    prompt = now_prompt;
+    host.set_shared(base, prompt);
+    std::string t;
+    for(const auto &c : diff) t += (t.empty() ? "" : "; ") + c["key"].get<std::string>() + " " + c["before"].dump() + " -> " + c["after"].dump();
+    host_change("updated", (looser ? "LOOSER quote age limit; " : "") + t, diff);
+  };
+  // ooa cores reload-keys: every key the host uses is read again and tested; the one in use stays when the test fails
+  auto reload_keys = [&] {
+    const HttpGet get = datareel_https_get(10);
+    if(live) {
+      std::string w1, w2, bad;
+      std::string k = keys::read_again(ac.key_env, &w1), v = keys::read_again(ac.secret_env, &w2);
+      if(k.empty() || v.empty()) bad = k.empty() ? w1 : w2;
+      else bad = alpaca_key_error(k, v, get);
+      if(bad.empty()) {
+        const bool same = k == keys::secret(ac.key_env) && v == keys::secret(ac.secret_env);
+        keys::set_key(ac.key_env, k);
+        keys::set_key(ac.secret_env, v);
+        live->set_keys(k, v);
+        host_change("keys", same ? "the Alpaca key was read again: the same one, it works" : "a new Alpaca key works and is used from the next poll");
+      } else {
+        host_change("refused", "the new Alpaca key is not used, the old one stays: " + bad);
+      }
+      sys::wipe(k);
+      sys::wipe(v);
+    }
+    std::set<std::string> names;
+    for(const CoreInfo &c : list_cores(root)) {
+      if(!c.enabled || c.removed || !c.error.empty()) continue;
+      const ModelConfig &m = c.cfg.model;
+      if(m.backend == "api" || (m.backend == "claude_code" && m.auth == "api_key")) names.insert(m.key_env.empty() || m.backend == "claude_code" ? "ANTHROPIC_API_KEY" : m.key_env);
+      else if(m.backend == "command" && !m.key_env.empty()) names.insert(m.key_env);
+    }
+    for(const std::string &n : names) {
+      std::string bad, k = keys::read_again(n, &bad), body, why;
+      bool tested = false;
+      if(!k.empty() && n == "ANTHROPIC_API_KEY") {   // the model list: read only and free
+        tested = true;
+        const int code = get("https://api.anthropic.com/v1/models?limit=1", {{"x-api-key", k}, {"anthropic-version", "2023-06-01"}}, body, why);
+        if(code != 200) bad = code ? "the AI service answered HTTP " + std::to_string(code) : "no answer from the AI service";
+      }
+      if(!k.empty() && bad.empty()) {
+        keys::set_key(n, k);
+        host_change("keys", n + " was read again" + (tested ? ", works" : " (it has no test)") + " and is used from the next run");
+      } else {
+        host_change("refused", "the new " + n + " is not used, the old one stays: " + bad);
+      }
+      sys::wipe(k);
+    }
+  };
+  std::error_code rk_ec;
+  std::filesystem::remove(root + "/RELOAD_KEYS", rk_ec);   // asked of an earlier host: this one just read them
   std::size_t snapshots_due = 0;   // cores busy in a model run at the last snapshot: written when the run ends
   while(!g_stop && !feed_done && std::chrono::steady_clock::now() < end) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    if(live && snapshot_sec > 0 && std::chrono::steady_clock::now() >= next_snapshot) {
-      next_snapshot = std::chrono::steady_clock::now() + std::chrono::seconds(snapshot_sec);
+    if(live)
+      for(const std::string &t : live->take_notices()) std::cout << t << "\n" << std::flush;
+    if(live && hs.snapshot_sec > 0 && std::chrono::steady_clock::now() >= next_snapshot) {
+      next_snapshot = std::chrono::steady_clock::now() + std::chrono::seconds(hs.snapshot_sec);
       snapshots_due = host.snapshot_all();
     } else if(snapshots_due) {
       snapshots_due = host.snapshot_due();
     }
     if(g_rescan || std::chrono::steady_clock::now() >= next_scan) {
       g_rescan = false;
-      next_scan = std::chrono::steady_clock::now() + std::chrono::seconds(rescan_sec);
+      change_settings();
+      if(std::filesystem::remove(root + "/RELOAD_KEYS", rk_ec)) reload_keys();
+      next_scan = std::chrono::steady_clock::now() + std::chrono::seconds(hs.rescan_sec);
       report(host.rescan());
       if(live && !shared_dir.empty()) activity.write(shared_dir, SimClock::system_wall());
-      if(live) live->set_keep_strikes(host.held_strikes());   // open legs keep their quotes outside the strike window
+      if(live) live->set_keep_strikes(host.held_strikes(ac.max_days));   // open legs keep their quotes outside the strike window
       if(recorder) {
         recorder->flush(SimClock::system_wall(), host.held_contracts());
         if(recorder->last_note() != recorder_note) {
@@ -942,6 +1118,7 @@ int cores_host(const Args &a, const std::string &root) {
         }
       }
       if(live) {
+        live->set_far(host.far_ranges(ac.max_days));
         std::vector<std::string> own = host.underlyings();   // OSA's feed follows the cores' names (12/06/2026)
         if(own != osa_watch_last) {
           if(publish_osa_watch(own)) std::cout << "OSA watch list: " << nlohmann::json(own).dump() << "\n" << std::flush;
@@ -966,7 +1143,7 @@ int cores_host(const Args &a, const std::string &root) {
   host.write_status("stopped");
   if(live) std::cout << "polls " << live->polls() << ", poll errors " << live->errors() << ", underlying prices from OSA's feed "
                     << live->prices_from_osa() << ", calls: stock " << live->stock_calls() << ", option pages "
-                    << live->option_calls() << ", requested names skipped (slow cycle) " << live->skipped_requested() << "\n";
+                    << live->option_calls() << (live->far_calls() ? ", far chain pages " + std::to_string(live->far_calls()) : std::string()) << ", requested names skipped (slow cycle) " << live->skipped_requested() << "\n";
   if(recorder) std::cout << "quote recorder: " << recorder->rows_written() << " rows in " << rc.dir << "\n";
   std::cout << format_scoreboard(scoreboard(root));
   ::close(lock_fd);
@@ -980,9 +1157,12 @@ int cmd_cores(const Args &a) {
   std::string err;
   if(sub == "list" || sub == "status") {
     nlohmann::json h = live_host(root);
-    std::set<std::string> run;
+    std::set<std::string> run, draining;
     if(h.is_object())
-      for(const auto &c : h["cores"]) run.insert(c.value("name", ""));
+      for(const auto &c : h["cores"]) {
+        run.insert(c.value("name", ""));
+        if(c.value("draining", false)) draining.insert(c.value("name", ""));
+      }
     std::vector<CoreInfo> cs = list_cores(root);
     std::printf("%-22s %-10s %-8s %-8s %-12s %-24s %s\n", "core", "role", "enabled", "running", "backend", "model", "underlyings");
     for(const CoreInfo &c : cs) {
@@ -990,7 +1170,7 @@ int cmd_cores(const Args &a) {
       for(const auto &s : c.cfg.underlyings) u += (u.empty() ? "" : ",") + s;
       std::printf("%-22s %-10s %-8s %-8s %-12s %-24s %s%s\n", c.name.c_str(), c.role.c_str(),
                   c.removed ? "removing" : c.enabled ? "yes" : "no",
-                  run.count(c.name) ? "yes" : "no", c.cfg.model.backend.c_str(),
+                  draining.count(c.name) ? "draining" : run.count(c.name) ? "yes" : "no", c.cfg.model.backend.c_str(),
                   (c.cfg.model.model.empty() ? c.cfg.model.style : c.cfg.model.model).c_str(), u.c_str(),
                   c.error.empty() ? "" : ("  ERROR: " + c.error).c_str());
     }
@@ -1029,13 +1209,73 @@ int cmd_cores(const Args &a) {
   }
   if(sub == "enable" || sub == "disable") {
     if(!core_set_enabled(root, name, sub == "enable", &err)) return fail(err);
-    std::cout << name << ": " << sub << "d; a running host " << (sub == "enable" ? "starts" : "stops") << " it at its next rescan\n";
+    std::cout << name << ": " << sub << "d; a running host " << (sub == "enable" ? "starts" : "stops") << " it at its next rescan"
+              << (sub == "disable" ? " (one that holds a position first manages it to its exit, with no new entries)" : "") << "\n";
     return 0;
+  }
+  if(sub == "set") {   // ooa cores set NAME key=value ... : checked, then written; a running host applies it
+    std::vector<std::pair<std::string, std::string>> kv;
+    for(std::size_t i = 2; i < a.pos.size(); i++) {
+      const auto eq = a.pos[i].find('=');
+      if(eq == std::string::npos || eq == 0) return fail("cores set NAME key=value ... (limits.max_open_contracts=20, flat_by=15:45, underlyings='[\"SPY\"]', key=null deletes)");
+      kv.push_back({a.pos[i].substr(0, eq), a.pos[i].substr(eq + 1)});
+    }
+    if(kv.empty()) return fail("cores set NAME key=value ...");
+    nlohmann::json done;
+    if(!core_set(root, name, kv, a.has("allow-looser"), &done, &err)) return fail(err);
+    for(const auto &c : done) std::cout << name << " " << c["key"].get<std::string>() << ": " << c["before"].dump() << " -> " << c["after"].dump() << "\n";
+    std::cout << (done.empty() ? "nothing to change\n" : "written; a running host applies it between two decisions (root/changes.jsonl)\n");
+    return 0;
+  }
+  if(sub == "host-set" || sub == "host-show") {   // the host's own settings (host_settings.h)
+    if(sub == "host-set") {
+      std::vector<std::pair<std::string, std::string>> kv;
+      for(std::size_t i = 1; i < a.pos.size(); i++) {
+        const auto eq = a.pos[i].find('=');
+        if(eq == std::string::npos || eq == 0) return fail("cores host-set key=value ... (ooa cores host-show lists them; key=null takes one out)");
+        kv.push_back({a.pos[i].substr(0, eq), a.pos[i].substr(eq + 1)});
+      }
+      if(kv.empty()) return fail("cores host-set key=value ...");
+      if(!host_settings_set(root, kv, a.has("allow-looser"), nullptr, &err)) return fail(err);
+      std::cout << "written; a running host applies it at its next rescan (host.log, changes.jsonl)\n";
+    }
+    HostSettings h;
+    const std::string t = read_file(host_settings_path(root));
+    const std::string bad = t.empty() ? "" : read_host_settings(nlohmann::json::parse(t, nullptr, false), HostSettings(), h);
+    if(!bad.empty()) return fail(host_settings_path(root) + ": " + bad);
+    std::cout << host_settings_json(h).dump(2) << "\n" << (t.empty() ? "(no host_settings.json: the defaults)\n" : "");
+    return 0;
+  }
+  if(sub == "reload-keys") {
+    if(!live_host(root).is_object()) return fail("no cores host runs on " + root + " (it reads its keys when it starts)");
+    std::ofstream(root + "/RELOAD_KEYS") << "1\n";
+    std::cout << "asked: the host reads its keys again and tests them at its next rescan; the result is in " << root << "/host.log\n";
+    return 0;
+  }
+  if(sub == "check") {   // ooa cores check [NAME] [--file core.json]: read only
+    int bad = 0;
+    auto one = [&](const std::string &n, const nlohmann::json &m) {
+      const std::string e = check_core_manifest(m);
+      std::cout << n << ": " << (e.empty() ? "ok" : e);
+      if(e.empty())
+        for(const std::string &u : unknown_core_settings(m)) std::cout << "; not a setting: " << u;
+      std::cout << "\n";
+      bad += !e.empty();
+    };
+    if(a.has("file")) {
+      std::ifstream in(a.get("file"));
+      one(a.get("file"), nlohmann::json::parse(in, nullptr, false));
+    } else {
+      for(const CoreInfo &c : list_cores(root))
+        if(name.empty() || c.name == name) one(c.name, nlohmann::json::parse(c.manifest_text, nullptr, false));
+    }
+    return bad ? 1 : 0;
   }
   if(sub == "remove") {
     if(!core_remove(root, name, &err)) return fail(err);
     if(live_host(root).is_object()) {
-      std::cout << name << ": removed; the running host stops it and moves it to " << root << "/_removed at its next rescan\n";
+      std::cout << name << ": removed; the running host manages what it still holds to its exit (no new entries), then stops it and moves it to "
+                << root << "/_removed\n";
       return 0;
     }
     std::string to;
@@ -1076,7 +1316,7 @@ int cmd_cores(const Args &a) {
     return 0;
   }
   if(sub == "host") return cores_host(a, root);
-  return fail("cores list|show|presets|add|enable|disable|remove|promote|scoreboard|site|admin|host [--root DIR]");
+  return fail("cores list|show|presets|add|set|check|enable|disable|remove|promote|host-show|host-set|reload-keys|scoreboard|site|admin|host [--root DIR]");
 }
 
 int cmd_recover(const Args &a) {
@@ -1101,6 +1341,7 @@ int cmd_live(const Args &a) {
   if(!alpaca_keys_present(ac)) return fail("Alpaca keys are not set (APCA_API_KEY_ID / APCA_API_SECRET_KEY, or the alpaca record of OOA's keys database: ooa keys source)");
   SessionConfig cfg;
   cfg.live = true;
+  live_quote_age(a, cfg, ac);
   std::string err;
   if(a.has("cash") && !parse_money(a.get("cash"), cfg.starting_cash)) return fail("bad --cash");
   if(a.has("fees") && !cfg.fees.load(a.get("fees"), &err)) return fail(err);
@@ -1229,6 +1470,7 @@ int main(int argc, char **argv) {
   if(a.cmd == "keys") return keys_command(argc, argv);
   if(a.cmd == "synth") return cmd_synth(a);
   if(a.cmd == "import") return cmd_import(a);
+  if(a.cmd == "db") return cmd_db(a);
   if(a.cmd == "clock") return cmd_clock(a);
   if(a.cmd == "quote") return cmd_quote(a, false);
   if(a.cmd == "chain") return cmd_quote(a, true);

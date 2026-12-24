@@ -39,6 +39,10 @@ class QuoteRecorder:
         self.rows_written = 0
         self.last_note = ''
 
+    def set_keep(self, keep_days, min_free_gb):
+        """While it runs, from the thread that calls flush(): how long days are kept, the free space it leaves."""
+        self.cfg.keep_days, self.cfg.min_free_gb = keep_days, min_free_gb
+
     def observe(self, r):
         with self._mu:
             self.last_seen = max(self.last_seen, r.ts)

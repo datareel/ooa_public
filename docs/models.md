@@ -271,8 +271,9 @@ amount), which is used for early assignment (section 10). Dividends are not paid
 
 ### Simplifications
 
-- There are no exchange holidays and no early closes. Every weekday is a full session with a 4:00 PM ET close. An
-  expiration date is taken from the OCC symbol as given.
+- There are no exchange holidays: every weekday is a session with a 4:00 PM ET close. On the built-in NYSE early
+  closes (2026-11-27, 2026-12-24, 2027-11-26, 2028-11-24) the close and PM settlement are at 1:00 PM. An expiration
+  date is taken from the OCC symbol as given.
 - AM settlement uses the last underlying print the session has seen before the expiry timer, which fires one second
   after 9:30 AM ET. This is not the exchange's special opening quotation (SOQ). The journal records the time of the
   print it used (`settlement_price_time`).

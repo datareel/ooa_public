@@ -33,8 +33,10 @@ NOT FINANCIAL ADVICE: for data analysis only; see NOTICE.
 #include <fstream>
 #include <unistd.h>
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <map>
+#include <mutex>
 #include <thread>
 
 #include <cmath>
@@ -44,6 +46,7 @@ NOT FINANCIAL ADVICE: for data analysis only; see NOTICE.
 #include "gxdlcode.h"
 #include "gxsocket.h"
 #include "http_api.h"
+#include "key_source.h"
 #include "oi_import.h"
 #include "options_activity.h"
 #include "recovery.h"
@@ -169,6 +172,64 @@ TEST(parse_alpaca_option_snapshots) {
   CHECK(!parse_stock_snapshot("{}", "XYZ", 9, u, &err));
 }
 
+// 12/22/2026 (simulator findings 1 and 3): the exchange's quote time is kept, so a frozen answer is seen as old
+TEST(alpaca_quote_time_is_kept) {
+  auto one = [](const char *t, Timestamp now) {
+    std::vector<MarketRecord> rows;
+    std::string token, err;
+    std::string q = std::string(R"({"snapshots": {"XYZ261218C00100000": {"latestQuote": {"ap": 2.1, "bp": 2.0)") + t + "}}}}";
+    CHECK(parse_option_snapshots(q, now, rows, &token, &err));
+    return rows.at(0);
+  };
+  const Timestamp now = et("2026-12-17T14:05:00Z");
+  MarketRecord r = one(R"(, "t": "2026-12-17T14:00:00Z")", now);
+  CHECK_EQ(r.ts, now);
+  CHECK_EQ(r.quote().ts, et("2026-12-17T14:00:00Z"));
+  CHECK_EQ(one(R"(, "t": "2026-12-17T14:00:12.123456789Z")", now).quote().ts, et("2026-12-17T14:00:12Z") + 123456789);
+  CHECK_EQ(one(R"(, "t": "2026-12-17T14:00:12.5Z")", now).quote().ts, et("2026-12-17T14:00:12Z") + 500000000);
+  for(const char *bad : {"", R"(, "t": "soon")", R"(, "t": 5)", R"(, "t": "2026-12-17T14:00:12.Z")", R"(, "t": "2026-12-17T14:00:12.1x3Z")"})
+    CHECK_EQ(one(bad, now).quote().ts, now);                                       // missing or malformed: the poll's time
+  CHECK_EQ(one(R"(, "t": "2026-12-17T14:05:09Z")", now).quote().ts, now);   // an exchange clock ahead of ours
+  // The recorder's CSV row is unchanged (the quote time stays out of it): read back, the record's time is used
+  MarketRecord back;
+  CHECK(parse_csv_record(r.csv(), back));
+  CHECK_EQ(back.quote().ts, now);
+  // A stock: the newer of the quote and the trade
+  MarketRecord u;
+  std::string err;
+  CHECK(parse_stock_snapshot(R"({"latestTrade": {"p": 5, "t": "2026-12-17T14:01:00Z"}, "latestQuote": {"t": "2026-12-17T14:03:00Z"}})", "XYZ", now, u, &err));
+  CHECK_EQ(u.underlying_quote().ts, et("2026-12-17T14:03:00Z"));
+}
+
+// A name whose option pages keep failing is said once when its quotes pass the limit, and once when they are back
+TEST(alpaca_poller_tells_stale_option_quotes) {
+  set_test_keys();
+  bool down = false;
+  FakeAlpaca fake;
+  HttpGet ok = fake.get();
+  AlpacaConfig cfg = test_cfg();
+  Timestamp t = et("2026-12-17T10:29:40");
+  AlpacaLiveSource src(cfg, [&](const std::string &url, const std::vector<std::pair<std::string, std::string>> &h, std::string &body, std::string &why) {
+    return down && url.find("/options/") != std::string::npos ? 500 : ok(url, h, body, why); }, [&] { return t; });
+  src.poll_once();
+  down = true;
+  std::vector<std::string> seen;
+  for(int i = 0; i < 10; i++) {
+    t += 15 * kNsPerSecond;
+    auto rows = src.poll_once();
+    CHECK(!rows.empty() && rows.back().poll == UnderlyingQuote::Poll::Complete);   // the cores still run (their exits)
+    for(auto &n : src.take_notices()) seen.push_back(n);
+  }
+  CHECK_EQ(seen.size(), std::size_t(1));
+  if(!seen.empty()) CHECK(seen[0].find("XYZ option quotes stale since 2026-12-17T10:29:40") != std::string::npos && seen[0].find("HTTP 500") != std::string::npos);
+  down = false;
+  t += 15 * kNsPerSecond;
+  src.poll_once();
+  seen = src.take_notices();
+  CHECK_EQ(seen.size(), std::size_t(1));
+  if(!seen.empty()) CHECK(seen[0].find("XYZ option quotes are back") != std::string::npos);
+}
+
 TEST(open_interest_import) {
   std::map<std::string, std::int64_t> oi;
   CHECK(parse_open_interest(R"({"XYZ261218C00100000": 1500, "junk": 3})", oi));
@@ -190,11 +251,15 @@ TEST(alpaca_poller_pages_merges_oi_and_redacts) {
   AlpacaLiveSource src(cfg, fake.get(), [&] { return t; });
   src.set_open_interest({{"XYZ261218C00100000", 1500}});
   auto rows = src.poll_once();
-  CHECK_EQ(rows.size(), std::size_t(4));   // the stock + 3 contracts over 2 pages
+  CHECK_EQ(rows.size(), std::size_t(5));   // the stock + 3 contracts over 2 pages + the end of the poll
   CHECK(fake.saw_headers);
   CHECK_EQ(fake.calls.load(), 3);
-  if(rows.size() == 4) {
+  if(rows.size() == 5) {
     CHECK(rows[0].kind == MarketRecord::Kind::Underlying);
+    // The first price says "wait, option quotes follow"; the repeat after them says "this poll is complete"
+    CHECK(rows[0].poll == UnderlyingQuote::Poll::More);
+    CHECK(rows[4].kind == MarketRecord::Kind::Underlying && rows[4].poll == UnderlyingQuote::Poll::Complete);
+    CHECK_EQ(rows[4].last, rows[0].last);
     CHECK_EQ(rows[1].open_interest, std::int64_t(1500));
   }
   auto again = src.poll_once();   // same wall time: still strictly later
@@ -203,7 +268,7 @@ TEST(alpaca_poller_pages_merges_oi_and_redacts) {
   src.set_underlyings({});
   CHECK(src.poll_once().empty());
   src.set_underlyings({"XYZ"});
-  CHECK_EQ(src.poll_once().size(), std::size_t(4));
+  CHECK_EQ(src.poll_once().size(), std::size_t(5));
   CHECK_EQ(src.underlyings().size(), std::size_t(1));
   // Errors never carry the key
   AlpacaConfig bad = cfg;
@@ -231,7 +296,14 @@ TEST(live_session_on_the_poller) {
   FakeAlpaca fake;
   AlpacaConfig cfg = test_cfg();
   cfg.max_polls = 2;
-  AlpacaLiveSource src(cfg, fake.get(), [] { return SimClock::system_wall(); });
+  // This test runs on today's clock: the canned contracts get a far expiry (XYZ261218 expired on 12/18/2026)
+  HttpGet canned = fake.get();
+  HttpGet far = [canned](const std::string &url, const std::vector<std::pair<std::string, std::string>> &h, std::string &body, std::string &why) {
+    int st = canned(url, h, body, why);
+    for(std::size_t p = 0; (p = body.find("XYZ261218", p)) != std::string::npos;) body.replace(p, 9, "XYZ991218");
+    return st;
+  };
+  AlpacaLiveSource src(cfg, far, [] { return SimClock::system_wall(); });
   SessionConfig sc = base_config();
   sc.live = true;
   std::ostringstream j;
@@ -240,8 +312,8 @@ TEST(live_session_on_the_poller) {
   CHECK_EQ(api.start(0), 0);
   std::atomic<bool> ordered{false};
   s.set_hook([&](Session &ss, const Event &e, Timestamp) {
-    if(!ordered && e.type() == EventType::Quote && std::get<QuoteUpdate>(e.payload).contract.to_compact() == "XYZ261218C00100000") {
-      ss.submit(order("BTO", "XYZ261218C00100000", 2));
+    if(!ordered && e.type() == EventType::Quote && std::get<QuoteUpdate>(e.payload).contract.to_compact() == "XYZ991218C00100000") {
+      ss.submit(order("BTO", "XYZ991218C00100000", 2));
       ordered = true;
     }
   });
@@ -280,7 +352,7 @@ TEST(alpaca_poller_takes_prices_from_osa_bars) {
   cfg.osa_bars_dir = dir;
   AlpacaLiveSource src(cfg, fake.get(), [&] { return t; });
   auto rows = src.poll_once();
-  CHECK_EQ(rows.size(), std::size_t(4));
+  CHECK_EQ(rows.size(), std::size_t(5));
   CHECK_EQ(fake.calls.load(), 2);   // the option pages only: no stock snapshot
   if(!rows.empty()) CHECK_EQ(rows[0].last, Price(1012500));
   CHECK_EQ(src.prices_from_osa(), 1);
@@ -357,8 +429,11 @@ TEST(alpaca_poller_batches_the_stock_fallback) {
   CHECK_EQ(src.errors(), 0);
   int under = 0;
   for(const auto &r : rows)
-    if(r.kind == MarketRecord::Kind::Underlying) under++;
+    if(r.kind == MarketRecord::Kind::Underlying && r.poll == UnderlyingQuote::Poll::More) under++;
   CHECK_EQ(under, 2);
+  // XYZ's price again closes the poll, after every name's options
+  CHECK(rows.back().underlying == "XYZ" && rows.back().poll == UnderlyingQuote::Poll::Complete);
+  CHECK_EQ(std::count_if(rows.begin(), rows.end(), [](const MarketRecord &r) { return r.poll == UnderlyingQuote::Poll::Complete; }), 1);
   if(!rows.empty()) CHECK(rows[0].kind == MarketRecord::Kind::Underlying && rows[0].underlying == "XYZ");
   // chunks of stock_batch names
   FakeAlpaca f1;
@@ -616,6 +691,21 @@ TEST(restart_recovery_rebuilds_the_books) {
   CHECK(recover_journal_text(bad, r2, &err));
   CHECK(!r2.ok());
   CHECK(!r2.mismatches.empty() && r2.mismatches[0].find("cash") == 0);
+  // Killed after a fill and before the next snapshot (12/23/2026): the fill is replayed on top of the snapshot and
+  // is not a mismatch; the snapshot itself is still checked, also with fills after it
+  const std::string fill =
+      "{\"time\": \"2026-12-21T12:01:00\", \"event\": \"fill\", \"ts\": 1797872460000000000, \"order_id\": 99, \"symbol\": "
+      "\"XYZ270115C00100000\", \"intent\": \"BTO\", \"qty\": 1, \"price\": 5, \"fee\": 0.65, \"filled\": 1, \"remaining\": 0}\n";
+  Recovered r4;
+  CHECK(recover_journal_text(journal + fill, r4, &err));
+  CHECK(r4.ok());
+  CHECK_EQ(r4.ledger.position("O:XYZ270115C00100000"), r.ledger.position("O:XYZ270115C00100000") + 1);
+  Price paid = 0;
+  CHECK(parse_money("500.65", paid));
+  CHECK_EQ(money_text(r4.ledger.cash()), money_text(r.ledger.cash() - paid));
+  Recovered r5;
+  CHECK(recover_journal_text(bad + fill, r5, &err));
+  CHECK(!r5.ok());
   // A torn last line (a crash mid-write) is skipped
   Recovered r3;
   CHECK(recover_journal_text(journal + "{\"time\": \"2026-12-2", r3, &err));
@@ -635,7 +725,14 @@ TEST(live_alpaca_optional) {
   auto rows = src.poll_once();
   std::printf("    live poll: %zu records, %d errors\n", rows.size(), src.errors());
   CHECK(!rows.empty());
-  CHECK(src.last_error().find(std::getenv(cfg.key_env.c_str())) == std::string::npos);
+  const std::string key = keys::secret(cfg.key_env);   // the environment or OOA's key store (getenv alone crashed here)
+  CHECK(!key.empty() && src.last_error().find(key) == std::string::npos);
+  // Alpaca's own quote times are read: every option record has one, never after the poll
+  std::size_t options = 0, timed = 0;
+  for(const auto &r : rows)
+    if(r.kind == MarketRecord::Kind::Option) options++, timed += r.quote_ts > 0 && r.quote_ts <= r.ts;
+  std::printf("    options %zu, with a quote time %zu\n", options, timed);
+  CHECK(options > 0 && timed == options);
 }
 
 int main() { return ooa_test::run_all(); }
@@ -723,4 +820,357 @@ TEST(alpaca_poller_reads_osa_bars_once_a_poll) {
   src.poll_once();
   CHECK_EQ(src.prices_from_osa(), 4);
   std::filesystem::remove_all(dir);
+}
+
+// OSA V2 writes five minute bars (12/24/2026): the price time is the bar's own end, not one minute after its start, and
+// a bar still forming is never stamped later than it was seen. Scratch files only, never the live feed.
+TEST(alpaca_osa_five_minute_bars_have_the_right_price_time) {
+  set_test_keys();
+  FakeAlpaca fake;
+  AlpacaConfig cfg = test_cfg();
+  cfg.underlyings = {"XYZ"};
+  const std::string dir = "/tmp/ooa_test_osa_bars5_" + std::to_string(::getpid());
+  std::filesystem::remove_all(dir);
+  const Timestamp t0 = eastern_to_utc(Date{2026, 12, 14}, 10, 0);
+  const std::string path = dir + "/2026-12-14/bars.jsonl";
+  std::filesystem::create_directories(dir + "/2026-12-14");
+  auto sec = [&](int s) { return t0 + static_cast<Timestamp>(s) * kNsPerSecond; };
+  auto add = [&](int start, double c, int f) {   // one feed line, its start in seconds from 10:00
+    std::ofstream o(path, std::ios::app);
+    o << "{\"k\": \"m\", \"s\": \"XYZ\", \"ts\": " << (t0 / kNsPerSecond + start) << ", \"c\": " << c << ", \"f\": " << f << "}\n";
+  };
+  cfg.osa_bars_dir = dir;
+  Timestamp now = 0;
+  AlpacaLiveSource src(cfg, fake.get(), [&] { return now; });
+  auto price = [&](int at, int from_osa) {   // the stock record of a poll at this second
+    now = sec(at);
+    auto rows = src.poll_once();
+    CHECK(!rows.empty());
+    CHECK_EQ(src.prices_from_osa(), from_osa);
+    return rows.empty() ? MarketRecord() : rows[0];
+  };
+  for(int start = -6600; start <= -600; start += 300) add(start, 100.0, 1);   // 20 steps and more: the interval is known
+  add(-300, 100.5, 1);   // 9:55 to 10:00, finished
+  MarketRecord r = price(20, 1);
+  CHECK_EQ(r.last, Price(1005000));
+  CHECK_EQ(r.quote_ts, sec(0));          // its end (it was 9:56: 4 minutes too old)
+  r = price(170, 2);
+  CHECK_EQ(r.quote_ts, sec(0));          // 170 s old and still used: one minute bars would have been refused
+  add(0, 101.0, 0);                      // 10:00 to 10:05, forming, written between the polls at 170 and 190
+  r = price(190, 3);
+  CHECK_EQ(r.last, Price(1010000));
+  CHECK_EQ(r.quote_ts, sec(170));        // seen since the last read, never later than its writing
+  r = price(210, 4);
+  CHECK_EQ(r.quote_ts, sec(170));        // nothing new was written: the same price keeps its time
+  add(0, 101.2, 0);
+  r = price(230, 5);
+  CHECK_EQ(r.quote_ts, sec(210));
+  add(0, 101.3, 1);                      // the same bar, finished
+  r = price(330, 6);
+  CHECK_EQ(r.last, Price(1013000));
+  CHECK_EQ(r.quote_ts, sec(300));
+  add(300, 101.4, 0);                    // the first line of the next bar, seconds after it began
+  r = price(332, 7);
+  CHECK_EQ(r.quote_ts, sec(330));
+  CHECK(r.quote_ts <= r.ts);
+  const int asked = src.stock_calls();
+  now = sec(332 + 181 + 60);             // older than bar_max_age_sec: Alpaca is asked instead
+  src.poll_once();
+  CHECK_EQ(src.prices_from_osa(), 7);
+  CHECK_EQ(src.stock_calls(), asked + 1);
+  std::filesystem::remove_all(dir);
+}
+
+// The time rule itself: some intervals, a first read, an unknown interval, a clock behind the bar
+TEST(alpaca_osa_bar_price_time_is_never_later_than_seen) {
+  auto s = [](std::int64_t v) { return v * kNsPerSecond; };
+  OsaBar b;
+  b.start = 6000;
+  b.close = 1;
+  b.final = true;
+  b.seen = s(6400);
+  CHECK_EQ(osa_bar_price_time(b, 60, s(6400)), s(6060));    // one minute bars, as before
+  CHECK_EQ(osa_bar_price_time(b, 300, s(6400)), s(6300));
+  CHECK_EQ(osa_bar_price_time(b, 600, s(6500)), s(6400));   // an interval too long: not later than it was seen
+  CHECK_EQ(osa_bar_price_time(b, 0, s(6400)), s(6000));     // not known: the older time
+  b.start = 6120;
+  CHECK_EQ(osa_bar_price_time(b, 300, s(6400)), s(6120));   // a stray bar off the 5 minute grid: its length is not known
+  b.start = 6000;
+  b.final = false;
+  b.after = 0;
+  b.seen = s(6100);
+  CHECK_EQ(osa_bar_price_time(b, 300, s(6100)), s(6000));   // forming at the first read of the file: its start
+  b.after = s(6080);
+  CHECK_EQ(osa_bar_price_time(b, 300, s(6200)), s(6080));
+  CHECK_EQ(osa_bar_price_time(b, 0, s(6200)), s(6080));     // forming, interval not known: the read before is still sure
+  b.after = s(6350);
+  b.seen = s(6370);
+  CHECK_EQ(osa_bar_price_time(b, 300, s(6370)), s(6300));   // a forming line read late: not after the bar's end
+  b.after = s(5990);
+  CHECK_EQ(osa_bar_price_time(b, 300, s(6370)), s(6000));   // the read before was before the bar
+  CHECK_EQ(osa_bar_price_time(b, 300, s(5900)), s(5900));   // never in the future
+}
+
+// The file's one interval (12/24/2026): a symbol with gaps, a file with one bar only, one minute bars, a stray bar off
+// the grid and a replaced file. A price may look older than it is, never newer. Scratch files only.
+TEST(alpaca_osa_bar_interval_from_the_steps) {
+  using Steps = std::map<std::int64_t, std::int64_t>;
+  CHECK_EQ(osa_bar_interval(Steps{}), 0);
+  CHECK_EQ(osa_bar_interval(Steps{{600, 1}}), 0);                       // the first steps of a day can all be gaps
+  CHECK_EQ(osa_bar_interval(Steps{{300, 19}}), 0);
+  CHECK_EQ(osa_bar_interval(Steps{{300, 20}}), 300);
+  CHECK_EQ(osa_bar_interval(Steps{{60, 500}, {120, 40}}), 60);          // one minute bars
+  CHECK_EQ(osa_bar_interval(Steps{{300, 60}, {600, 90}}), 300);         // more gaps than steps of the real interval
+  CHECK_EQ(osa_bar_interval(Steps{{60, 3}, {240, 3}, {300, 5000}, {600, 80}}), 300);   // strays, as on 12/11/2026
+  CHECK_EQ(osa_bar_interval(Steps{{120, 1}, {300, 19}}), 0);            // a stray in a young file: nothing is known yet
+  CHECK_EQ(osa_bar_interval(Steps{{120, 1}, {300, 21}}), 300);
+  CHECK_EQ(osa_bar_interval(Steps{{900, 12}, {600, 9}}), 0);            // 20 steps and more, but all of them gaps
+  CHECK_EQ(osa_bar_interval(Steps{{600, 2}, {2700, 2}, {3300, 2}, {7500, 13}, {11400, 1}}), 0);   // as on 11/22/2026
+}
+
+TEST(alpaca_osa_bars_have_one_interval_for_the_file) {
+  set_test_keys();
+  const std::string dir = "/tmp/ooa_test_osa_bars_iv_" + std::to_string(::getpid());
+  const std::string path = dir + "/2026-12-14/bars.jsonl";
+  const Timestamp t0 = eastern_to_utc(Date{2026, 12, 14}, 10, 0);
+  auto sec = [&](int s) { return t0 + static_cast<Timestamp>(s) * kNsPerSecond; };
+  auto line = [&](const char *sym, int start, double c, int f) {   // the start in seconds from 10:00
+    std::ostringstream o;
+    o << "{\"k\": \"m\", \"s\": \"" << sym << "\", \"ts\": " << (t0 / kNsPerSecond + start) << ", \"c\": " << c << ", \"f\": " << f << "}\n";
+    return o.str();
+  };
+  auto write = [&](const std::string &text, bool more) {
+    std::ofstream o(path, more ? std::ios::app : std::ios::trunc);
+    o << text;
+  };
+  FakeAlpaca fake;
+  Timestamp now = 0;
+  // A new poller on a new file of this text; the price time of GAP or XYZ at a second of the day (0: not from the file)
+  std::unique_ptr<AlpacaLiveSource> src;
+  auto open = [&](const std::string &text) {
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir + "/2026-12-14");
+    write(text, false);
+    AlpacaConfig cfg = test_cfg();
+    cfg.underlyings = {"GAP", "XYZ"};
+    cfg.osa_bars_dir = dir;
+    src = std::make_unique<AlpacaLiveSource>(cfg, fake.get(), [&] { return now; });
+  };
+  auto at = [&](const std::string &sym, int s) {
+    now = sec(s);
+    const int before = src->prices_from_osa();
+    auto rows = src->poll_once();
+    if(src->prices_from_osa() == before) return Timestamp(0);
+    for(const MarketRecord &r : rows)
+      if(r.kind == MarketRecord::Kind::Underlying && r.underlying == sym) return r.quote_ts;
+    return Timestamp(0);
+  };
+  auto bars = [&](const char *sym, int step, int n) {   // n finished bars of this length, the last one ends at 10:00
+    std::string o;
+    for(int i = n; i >= 1; i--) o += line(sym, -i * step, 50, 1);
+    return o;
+  };
+  const std::string five = bars("XYZ", 300, 25);
+  // GAP trades seldom: its own steps are 30 and 10 minutes, the file's bars are 5 minutes long
+  open(line("GAP", -2700, 9.0, 1) + line("GAP", -900, 9.1, 1) + line("GAP", -300, 9.2, 1) + five);
+  CHECK_EQ(at("GAP", 100), sec(0));     // by its own steps: 10 minutes long, stamped "now"
+  CHECK_EQ(at("XYZ", 101), sec(0));
+  open(line("GAP", -900, 9.1, 1) + five);   // its last bar ended 10 minutes ago: too old, Alpaca is asked for GAP only
+  now = sec(20);
+  src->poll_once();
+  CHECK_EQ(src->prices_from_osa(), 1);
+  // Too few bars in the file: the interval is not known, the bar's start counts
+  open(bars("XYZ", 300, 2) + line("XYZ", 0, 50, 1));
+  CHECK_EQ(at("XYZ", 130), sec(0));
+  // One minute bars
+  open(line("GAP", -600, 9, 1) + bars("XYZ", 60, 25) + line("GAP", -60, 9.1, 1));
+  CHECK_EQ(at("XYZ", 5), sec(0));
+  CHECK_EQ(at("GAP", 6), sec(0));
+  // A stray bar of another symbol, 4 minutes after the one before: nothing is known while the file is young (older,
+  // never newer), and no effect once the file has more bars
+  const std::string stray = line("ODD", -600, 1, 1) + line("ODD", -360, 1, 1);
+  open(stray + bars("XYZ", 300, 20));      // 19 steps of 5 minutes, 1 of 4: the bar's start counts, 9:55
+  CHECK_EQ(at("XYZ", 20), Timestamp(0));   // over 3 minutes old: Alpaca is asked instead
+  open(stray + bars("XYZ", 300, 25) + bars("ABC", 300, 25));
+  CHECK_EQ(at("XYZ", 20), sec(0));
+  // A stray bar of the symbol itself, 9:58: its length is not known, its start counts and not 10:03 or the time it was seen
+  open(five + bars("ABC", 300, 25) + line("XYZ", -120, 60, 1));
+  CHECK_EQ(at("XYZ", 20), sec(-120));
+  // The file is replaced by a shorter one: read from its start, and what was there at that first read is not taken as new
+  open(five + line("XYZ", 0, 53, 0));
+  CHECK_EQ(at("XYZ", 70), sec(0));
+  write(line("XYZ", 0, 54, 0), false);
+  CHECK_EQ(at("XYZ", 90), sec(0));      // not 70: when this line was written is not known
+  write(line("XYZ", 0, 55, 0), true);
+  CHECK_EQ(at("XYZ", 130), sec(90));    // written since the last read
+  write(line("XYZ", 0, 56, 1), true);
+  CHECK_EQ(at("XYZ", 310), sec(300));   // the interval known before is kept
+  std::filesystem::remove_all(dir);
+}
+
+// 12/23/2026: the poller's settings and keys change while it runs, at a poll's start; a key Alpaca refuses is told
+TEST(alpaca_poller_changes_settings_and_keys_live) {
+  set_test_keys();
+  std::vector<std::string> keys_seen, urls;
+  std::mutex mu;   // the poller asks from several threads
+  FakeAlpaca fake;
+  HttpGet inner = fake.get();
+  HttpGet get = [&](const std::string &url, const std::vector<std::pair<std::string, std::string>> &h, std::string &body, std::string &why) {
+    std::lock_guard<std::mutex> g(mu);
+    for(const auto &kv : h)
+      if(kv.first == "APCA-API-KEY-ID") keys_seen.push_back(kv.second);
+    urls.push_back(url);
+    if(h[0].second == "fake-refused") return 403;
+    if(url.find("/v2/stocks/SPY/snapshot") != std::string::npos) return 200;
+    return inner(url, h, body, why);
+  };
+  AlpacaConfig c = test_cfg();
+  c.feed = "opra";
+  AlpacaLiveSource src(c, get, [] { return et("2026-12-14T10:00:00"); });
+  src.poll_once();
+  CHECK(!keys_seen.empty());
+  for(const std::string &k : keys_seen) CHECK_EQ(k, std::string("test-key-id"));
+  bool ind = false;
+  for(const std::string &u : urls) ind = ind || u.find("feed=indicative") != std::string::npos;
+  CHECK(!ind);
+  CHECK_EQ(alpaca_key_error("fake-refused", "x", get), std::string("Alpaca answered HTTP 403"));
+  CHECK_EQ(alpaca_key_error("fake-new", "x", get), std::string(""));
+  CHECK(!alpaca_key_error("", "x", get).empty());
+  keys_seen.clear();
+  urls.clear();
+  AlpacaConfig n = c;
+  n.feed = "indicative";
+  n.underlyings.clear();   // not one of the settings it takes
+  src.set_poll_settings(n);
+  src.set_keys("fake-new", "fake-new-secret");
+  CHECK(!src.poll_once().empty());
+  CHECK(!keys_seen.empty());
+  for(const std::string &k : keys_seen) CHECK_EQ(k, std::string("fake-new"));
+  for(const std::string &u : urls) ind = ind || u.find("feed=indicative") != std::string::npos;
+  CHECK(ind);
+  CHECK_EQ(src.underlyings().size(), std::size_t(1));
+}
+
+// 12/23/2026: the far chain has its own request, marks its quotes, and its failure is not the common poll's
+TEST(alpaca_far_chain) {
+  set_test_keys();
+  std::vector<std::string> urls;
+  std::mutex mu;
+  bool down = false;
+  FakeAlpaca fake;
+  HttpGet inner = fake.get();
+  HttpGet get = [&](const std::string &url, const std::vector<std::pair<std::string, std::string>> &h, std::string &body, std::string &why) {
+    std::lock_guard<std::mutex> g(mu);
+    urls.push_back(url);
+    if(url.find("&type=put") != std::string::npos) {
+      if(down) return 500;
+      body = R"({"snapshots": {"XYZ270416P00080000": {"latestQuote": {"ap": 2.10, "as": 12, "bp": 2.00, "bs": 7, "t": "2026-12-14T14:59:50Z"}}}, "next_page_token": null})";
+      return 200;
+    }
+    return inner(url, h, body, why);
+  };
+  AlpacaLiveSource src(test_cfg(), get, [] { return et("2026-12-14T10:00:00"); });
+  FarRange f;
+  f.min_days = 60;
+  f.max_days = 180;
+  f.min_otm_pct = 10;
+  f.max_otm_pct = 40;
+  src.set_far({{"XYZ", f}});
+  CHECK(src.far_once().empty());   // no price known yet: nothing asked
+  CHECK(urls.empty());
+  for(const MarketRecord &r : src.poll_once()) CHECK(!r.far);
+  for(const std::string &u : urls) CHECK(u.find("&type=") == std::string::npos);
+  auto rows = src.far_once();
+  CHECK_EQ(rows.size(), std::size_t(1));
+  CHECK(rows[0].far && rows[0].quote_ts == et("2026-12-14T09:59:50"));
+  CHECK(urls.back().find("&type=put&expiration_date_gte=2027-02-12&expiration_date_lte=2027-06-12&strike_price_gte=60.75&strike_price_lte=91.13") != std::string::npos);
+  f.keep_lo = f.keep_hi = 105;   // held, and in the money after a fall: still asked for
+  src.set_far({{"XYZ", f}});
+  src.far_once();
+  CHECK(urls.back().find("&strike_price_lte=105.00") != std::string::npos);
+  down = true;
+  const int errors = src.errors();
+  CHECK(src.far_once().empty());
+  CHECK_EQ(src.errors(), errors + 1);
+  CHECK(src.last_error().find("far chain: HTTP 500") != std::string::npos);
+  CHECK(!src.poll_once().empty());
+  CHECK(src.take_notices().empty());
+}
+
+// 12/23/2026: the far chain is asked after every common poll, on its own thread: an answer that hangs costs the common
+// poll nothing (its polls go on, each complete), one round is out at a time, and record times never go back
+TEST(alpaca_far_chain_never_holds_up_the_common_poll) {
+  set_test_keys();
+  std::mutex mu;
+  std::condition_variable cv;
+  bool hang = false;
+  int far_asked = 0, far_out = 0, far_most = 0;
+  FakeAlpaca fake;
+  HttpGet inner = fake.get();
+  HttpGet get = [&](const std::string &url, const std::vector<std::pair<std::string, std::string>> &h, std::string &body, std::string &why) {
+    std::unique_lock<std::mutex> g(mu);
+    if(url.find("&type=put") == std::string::npos) return inner(url, h, body, why);
+    far_asked++;
+    far_most = std::max(far_most, ++far_out);
+    cv.notify_all();
+    cv.wait(g, [&] { return !hang; });
+    far_out--;
+    body = R"({"snapshots": {"XYZ270416P00080000": {"latestQuote": {"ap": 2.10, "as": 12, "bp": 2.00, "bs": 7, "t": "2026-12-14T14:59:50Z"}}}, "next_page_token": null})";
+    return 200;
+  };
+  AlpacaConfig c = test_cfg();
+  c.poll_seconds = 1;
+  c.max_polls = 0;
+  std::atomic<Timestamp> now{et("2026-12-14T10:00:00")};
+  AlpacaLiveSource src(c, get, [&] { return now.fetch_add(kNsPerSecond / 100) + kNsPerSecond / 100; });
+  FarRange f;
+  f.min_days = 60;
+  src.set_far({{"XYZ", f}});
+  Timestamp last = 0;
+  int complete = 0, far_rows = 0;
+  // Reads records until n polls are complete (more: also until a far record came)
+  const auto read = [&](int n, bool want_far) {
+    complete = far_rows = 0;
+    MarketRecord r;
+    while((complete < n || (want_far && !far_rows)) && src.next(r)) {
+      CHECK(r.ts >= last);
+      last = std::max(last, r.ts);
+      if(r.poll == UnderlyingQuote::Poll::Complete) complete++;
+      if(r.far) {
+        far_rows++;
+        CHECK_EQ(r.quote_ts, et("2026-12-14T09:59:50"));   // its own Alpaca time, whatever time it was handed out
+      }
+    }
+  };
+  src.start();
+  read(4, true);
+  {
+    std::lock_guard<std::mutex> g(mu);
+    CHECK(far_asked >= 3 && far_asked <= src.polls());   // once a poll, not every second one
+    hang = true;
+  }
+  {
+    std::unique_lock<std::mutex> g(mu);
+    CHECK(cv.wait_for(g, std::chrono::seconds(30), [&] { return far_out == 1; }));
+  }
+  MarketRecord r;
+  int asked = 0;
+  {
+    std::lock_guard<std::mutex> g(mu);
+    asked = far_asked;
+  }
+  read(4, false);
+  CHECK_EQ(complete, 4);   // the common poll went on, complete, while the far answer hung
+  {
+    std::lock_guard<std::mutex> g(mu);
+    CHECK_EQ(far_asked, asked);   // no second round on top of the one that hangs
+    hang = false;
+  }
+  cv.notify_all();
+  read(2, true);
+  CHECK(far_rows > 0);
+  CHECK_EQ(far_most, 1);
+  CHECK_EQ(src.errors(), 0);
+  src.stop();   // also with a round on its way: the source ends
+  while(src.next(r)) {}
 }

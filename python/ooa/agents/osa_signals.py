@@ -12,6 +12,7 @@ for trading options"). No market data calls: OSA's files only.
                     day, bars up to its clock only
   feed_history      the daily history from the feed's bars (for a name OSA keeps no all_stocks bars for: SPY, QQQ)
   feed_intraday     today's session from the 5 minute bars
+  feed_technicals   the personal checklist (EMA9, EMA20, SMA50, SMA200, VWAP, SAR, MACD) on 5m / 15m / 60m / daily bars
   osa_inputs, short_interest   OSA's profile table ($OSA_DATA/market/inputs/inputs.json)
   flow_side         an underlying's option volume split by each contract's last trade against its quote
   publish_osa_watch the cores' underlyings to $OSA_DATA/market/inputs/extra_symbols.txt (live host only)
@@ -239,6 +240,145 @@ def feed_intraday(s, now):
     return out
 
 
+def _ema_of(x, n):
+    """An EMA seeded with the simple average of the first n values (None before)."""
+    out = [None] * len(x)
+    if n == 0 or len(x) < n:
+        return out
+    s = 0.0
+    for v in x[:n]:
+        s += v
+    e, k = s / n, 2.0 / (n + 1.0)
+    out[n - 1] = e
+    for i in range(n, len(x)):
+        out[i] = e = x[i] * k + e * (1 - k)
+    return out
+
+
+def _sar_of(b):
+    """Wilder's parabolic SAR (0.02 step, 0.2 most) at the last bar; None under 5 bars."""
+    if len(b) < 5:
+        return None
+    up = b[1].c >= b[0].c
+    sar = min(b[0].l, b[1].l) if up else max(b[0].h, b[1].h)
+    ep, af = max(b[0].h, b[1].h) if up else min(b[0].l, b[1].l), 0.02
+    for i in range(2, len(b)):
+        sar += af * (ep - sar)
+        if up:
+            sar = min(sar, b[i - 1].l, b[i - 2].l)
+            if b[i].l < sar:
+                up, sar, ep, af = False, ep, b[i].l, 0.02
+            elif b[i].h > ep:
+                ep, af = b[i].h, min(0.2, af + 0.02)
+        else:
+            sar = max(sar, b[i - 1].h, b[i - 2].h)
+            if b[i].h > sar:
+                up, sar, ep, af = True, ep, b[i].h, 0.02
+            elif b[i].l < ep:
+                ep, af = b[i].l, min(0.2, af + 0.02)
+    return sar
+
+
+def _tf_checklist(b, vwap):
+    out = {'bars': len(b)}
+    if not b:
+        out.update(state='no_data', bull=0, of=0)
+        return out
+    c = [x.c for x in b]
+    last = c[-1]
+    out['close'] = _r2(last)
+    checks = {}
+
+    def put(name, v):
+        if v is not None:
+            out[name] = _r2(v)
+            checks[name] = last > v
+
+    def sma(n):
+        if len(c) < n:
+            return None
+        s = 0.0
+        for v in c[-n:]:
+            s += v
+        return s / n
+    put('ema9', _ema_of(c, 9)[-1])
+    put('ema20', _ema_of(c, 20)[-1])
+    put('sma50', sma(50))
+    put('sma200', sma(200))
+    if vwap > 0:
+        put('vwap', vwap)
+    put('sar', _sar_of(b))
+    if len(c) >= 34:   # MACD 12 / 26 / 9
+        e12, e26 = _ema_of(c, 12), _ema_of(c, 26)
+        m = [e12[i] - e26[i] for i in range(25, len(c))]
+        hist = m[-1] - _ema_of(m, 9)[-1]
+        out['macd'] = njson.c_round(m[-1] * 1e4) / 1e4
+        out['macd_hist'] = njson.c_round(hist * 1e4) / 1e4
+        checks['macd'] = hist > 0
+    bull, of = sum(checks.values()), len(checks)
+    out['checks'] = checks
+    out['bull'] = bull
+    out['of'] = of
+    out['state'] = 'no_data' if of < 3 else 'bull' if bull * 3 >= of * 2 else 'bear' if bull * 3 <= of else 'mixed'
+    return out
+
+
+def _group_bars(b, secs):
+    """b: [(start, OsaFeedBar)]; the bars of each secs seconds as one."""
+    out = []
+    for t, x in b:
+        k = t // secs * secs
+        if not out or out[-1][0] != k:
+            out.append((k, OsaFeedBar(x.o, x.h, x.l, x.c, x.v)))
+        else:
+            o = out[-1][1]
+            o.h, o.l, o.c, o.v = max(o.h, x.h), min(o.l, x.l), x.c, o.v + x.v
+    return [x for _, x in out]
+
+
+def feed_technicals(s, now):
+    today = utc_to_eastern_date(now)[0]
+    timed = []
+    pv, vol, rh, rl, ro = 0.0, 0.0, -1e300, 1e300, 0.0
+    for ts in sorted(s.minutes):
+        d, sod = utc_to_eastern_date(ts * K_NS_PER_SECOND)
+        if d != today:
+            continue
+        x = s.minutes[ts]
+        timed.append((ts, x))
+        if 9 * 3600 + 30 * 60 <= sod < 16 * 3600:
+            if ro == 0:
+                ro = x.o
+            rh, rl = max(rh, x.h), min(rl, x.l)
+            pv += (x.h + x.l + x.c) / 3 * x.v
+            vol += x.v
+    m5 = [x for _, x in timed]
+    if not m5 and not s.daily:
+        return None
+    vwap = pv / vol if vol > 0 else 0.0
+    out = {'source': 'OSA market feed bars: the personal checklist (EMA9, EMA20, SMA50, SMA200, VWAP, SAR, MACD)'}
+    f5 = _tf_checklist(m5, vwap)
+    if len(m5) >= 2:
+        f5.update(last_low=_r2(m5[-1].l), prev_low=_r2(m5[-2].l), last_high=_r2(m5[-1].h), prev_high=_r2(m5[-2].h))
+    out['5m'] = f5
+    out['15m'] = _tf_checklist(_group_bars(timed, 900), vwap)
+    out['60m'] = _tf_checklist(_group_bars(timed, 3600), vwap)
+    d = [s.daily[k] for k in sorted(s.daily)[-260:]]
+    if ro > 0:
+        d.append(OsaFeedBar(ro, rh, rl, m5[-1].c, vol))   # today so far
+    fd = _tf_checklist(d, 0)
+    if len(d) >= 15:   # the average true range of the last 14 days, percent of the price
+        tr = 0.0
+        for i in range(len(d) - 14, len(d)):
+            tr += max(d[i].h - d[i].l, abs(d[i].h - d[i - 1].c), abs(d[i].l - d[i - 1].c))
+        if d[-1].c > 0:
+            fd['atr14_pct'] = _r2(tr / 14 / d[-1].c * 100)
+    out['daily'] = fd
+    if vwap > 0:
+        out['vwap'], out['session_high'], out['session_low'] = _r2(vwap), _r2(rh), _r2(rl)
+    return out
+
+
 def osa_inputs():
     if _standalone():
         return None
@@ -297,8 +437,9 @@ def flow_side(qs):
 
 
 def publish_osa_watch(underlyings):
-    """False when nothing was written (standalone, no OSA market folder, unchanged)."""
-    if _standalone():
+    """False when nothing was written (standalone, no OSA market folder, unchanged). Only where OSA_DATA is set: ooa_prod's
+    host owns the list in the default folder, and this version never writes the live data on its own."""
+    if _standalone() or not os.environ.get('OSA_DATA'):
         return False
     d = os.path.join(osa_data_dir(), 'market', 'inputs')
     if not os.path.isdir(d):

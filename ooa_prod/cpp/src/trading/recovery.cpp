@@ -83,6 +83,29 @@ void settle(Ledger &l, Timestamp ts, const J &j, const char *event) {
             std::string(event) + " shares");
 }
 
+// The rebuilt books against a snapshot, at the snapshot's own place in the journal
+std::vector<std::string> against_snapshot(const Ledger &ledger, const J &s) {
+  std::vector<std::string> out;
+  if(money(s, "cash") != ledger.cash())
+    out.push_back("cash " + money_text(ledger.cash()) + " != snapshot " + money_text(money(s, "cash")));
+  std::map<std::string, std::pair<std::int64_t, Price>> snap;
+  if(s.contains("positions"))
+    for(const auto &p : s["positions"]) snap[str(p, "instrument")] = {integer(p, "qty"), money(p, "basis")};
+  for(const std::string &inst : ledger.open_instruments()) {
+    auto it = snap.find(inst);
+    std::int64_t q = ledger.position(inst);
+    Price b = ledger.basis(inst);
+    if(it == snap.end()) out.push_back(inst + ": " + std::to_string(q) + " held, not in the snapshot");
+    else {
+      if(it->second.first != q) out.push_back(inst + ": qty " + std::to_string(q) + " != snapshot " + std::to_string(it->second.first));
+      if(it->second.second != b) out.push_back(inst + ": basis " + money_text(b) + " != snapshot " + money_text(it->second.second));
+      snap.erase(it);
+    }
+  }
+  for(const auto &kv : snap) out.push_back(kv.first + ": in the snapshot, not in the rebuilt books");
+  return out;
+}
+
 }  // namespace
 
 JsonObj Recovered::check_json() const {
@@ -100,7 +123,6 @@ bool recover_journal_text(const std::string &text, Recovered &r, std::string *er
   std::istringstream in(text);
   std::string line;
   std::map<std::uint64_t, Order> orders;
-  J last_snapshot;
   bool started = false;
   while(std::getline(in, line)) {
     if(line.empty()) continue;
@@ -187,7 +209,11 @@ bool recover_journal_text(const std::string &text, Recovered &r, std::string *er
               ev == "expired_worthless") {
       settle(r.ledger, ts, j, ev.c_str());
     } else if(ev == "snapshot" || ev == "end_of_day") {
-      last_snapshot = j;
+      // The books at this point of the journal must match it. Fills after the last snapshot (a host killed between a
+      // fill and its next snapshot) are replayed on top: they are not in it, and are not a mismatch.
+      r.snapshot_found = true;
+      r.snapshot_time = str(j, "time");
+      r.mismatches = against_snapshot(r.ledger, j);
     }
   }
   if(!started) {
@@ -196,28 +222,6 @@ bool recover_journal_text(const std::string &text, Recovered &r, std::string *er
   }
   for(const auto &kv : orders)
     if(working(kv.second.state)) r.working.push_back(kv.second);
-  // Check against the last snapshot
-  if(last_snapshot.is_object()) {
-    r.snapshot_found = true;
-    r.snapshot_time = str(last_snapshot, "time");
-    if(money(last_snapshot, "cash") != r.ledger.cash())
-      r.mismatches.push_back("cash " + money_text(r.ledger.cash()) + " != snapshot " + money_text(money(last_snapshot, "cash")));
-    std::map<std::string, std::pair<std::int64_t, Price>> snap;
-    if(last_snapshot.contains("positions"))
-      for(const auto &p : last_snapshot["positions"]) snap[str(p, "instrument")] = {integer(p, "qty"), money(p, "basis")};
-    for(const std::string &inst : r.ledger.open_instruments()) {
-      auto it = snap.find(inst);
-      std::int64_t q = r.ledger.position(inst);
-      Price b = r.ledger.basis(inst);
-      if(it == snap.end()) r.mismatches.push_back(inst + ": " + std::to_string(q) + " held, not in the snapshot");
-      else {
-        if(it->second.first != q) r.mismatches.push_back(inst + ": qty " + std::to_string(q) + " != snapshot " + std::to_string(it->second.first));
-        if(it->second.second != b) r.mismatches.push_back(inst + ": basis " + money_text(b) + " != snapshot " + money_text(it->second.second));
-        snap.erase(it);
-      }
-    }
-    for(const auto &kv : snap) r.mismatches.push_back(kv.first + ": in the snapshot, not in the rebuilt books");
-  }
   std::string why = r.ledger.check();
   if(!why.empty()) r.mismatches.push_back("ledger: " + why);
   return true;

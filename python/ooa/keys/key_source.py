@@ -20,12 +20,13 @@ import sys
 import threading
 
 from . import unlock
-from .keystore import Auth, KeyStore, valid_name
+from .keystore import Auth, KeyStore, run_program, valid_name
 
 _LIVE_WORDS = ('LIVE', 'TRADE', 'TRADING', 'SCHWAB', 'TRADESTATION', 'WEBULL', 'BROKER')
 
 _lock = threading.Lock()
-_state = {'tried': False, 'prompt': False, 'error': '', 'ks': None, 'values': {}}
+_state = {'tried': False, 'prompt': False, 'error': '', 'ks': None, 'values': {},
+          'given': {}}   # given: set_key, values given to the running process
 
 
 def is_live_key_name(env_name):
@@ -126,6 +127,9 @@ def secret(env_name):
 
 
 def _lookup(env_name):
+    with _lock:
+        if env_name in _state['given']:
+            return _state['given'][env_name], ''
     k = os.environ.get(env_name, '').rstrip()
     if k:
         return k, ''
@@ -150,6 +154,44 @@ def _lookup(env_name):
                     'database: ' + where + ')')
 
 
+def set_key(env_name, value):
+    """Give this process a new value for a key while it runs (the host's reload, after its test): secret() then returns
+    it in place of the environment's or the store's. An empty value takes it back. In memory only."""
+    with _lock:
+        _state['given'].pop(env_name, None)
+        if value:
+            _state['given'][env_name] = value
+
+
+def read_again(env_name):
+    """(key, why): a key read again from its source, past what this process has read before: the refresh program in
+    OOA_KEYS_REFRESH (a node whose keys come from a secrets loader: `PROGRAM NAME` prints the value into a pipe), else
+    OOA's key store opened again, else the environment. The keys in use are not changed; why never holds a value."""
+    if not env_name:
+        return '', 'no key variable named'
+    if is_live_key_name(env_name):
+        return '', env_name + ' names a live trading key: OOA never accepts one (virtual trading only)'
+    prog = os.environ.get('OOA_KEYS_REFRESH', '')
+    if prog:
+        started, rc, out, _, timed_out = run_program([prog, env_name], '', 60)
+        v = out.rstrip() if started and not timed_out and rc == 0 else ''
+        if v:
+            return v, ''
+        return '', 'no key: ' + env_name + (
+            ': the refresh program did not start' if not started else ': the refresh program took too long' if timed_out
+            else ' was not found by the refresh program (exit %d)' % rc)
+    with _lock:   # the store again, not what was read before
+        _state.update(tried=False, error='', ks=None, values={})
+        rf = record_for(env_name)
+        if rf and _open():
+            r, v = _state['ks'].get(*rf)
+            v = v.rstrip() if r.ok else ''
+            if v:
+                return v, ''
+    v = os.environ.get(env_name, '').rstrip()
+    return v, '' if v else 'no key: ' + env_name + " is neither in OOA's keys database nor in the environment"
+
+
 def live_key(env_name):
     """(key, why): a live broker key, for broker code only (owner 12/10/2026: OOA may accept live keys for the
     user's own account, from the encrypted store or the environment only): the environment, then the store, as
@@ -166,4 +208,4 @@ def allow_password_prompt(allow):
 
 def reset_key_source():
     with _lock:
-        _state.update(tried=False, error='', ks=None, values={})
+        _state.update(tried=False, error='', ks=None, values={}, given={})

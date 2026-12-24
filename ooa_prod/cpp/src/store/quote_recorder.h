@@ -33,7 +33,7 @@ NOT FINANCIAL ADVICE: for data analysis only; see NOTICE.
 //   - of each underlying's first `expiries` expirations within `max_days`, the `strikes_each_side` strikes on each
 //     side of the price, calls and puts
 //   - every contract the cores hold, wherever it is
-// Not replicated (DRCM's flat file list excludes db/); each node keeps its own `keep_days` (90) and stops writing
+// DRCM's flat file list excludes db/: automate/ooa_db_backup.sh replicates it (docs/manager.md). Each node keeps its own `keep_days` (90) and stops writing
 // when the disk has less than `min_free_gb` (50) free.
 // ----------------------------------------------------------- //
 #ifndef OOA_STORE_QUOTE_RECORDER_H
@@ -63,6 +63,11 @@ struct RecorderConfig {
 class QuoteRecorder {
 public:
   explicit QuoteRecorder(RecorderConfig cfg);
+  // While it runs, from the thread that calls flush(): how long days are kept, the free space it leaves
+  void set_keep(int keep_days, double min_free_gb) {
+    cfg_.keep_days = keep_days;
+    cfg_.min_free_gb = min_free_gb;
+  }
   ~QuoteRecorder();
   // Every record the poller produced (thread safe; the feeder thread)
   void observe(const MarketRecord &r);

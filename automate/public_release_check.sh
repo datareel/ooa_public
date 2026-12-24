@@ -16,6 +16,7 @@ set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 NAMES=${HOME}/.config/ooa/publish_names.list
 [ -f "${NAMES}" ] || NAMES=${HOME}/.config/osa/publish_names.list
+CUTS=${HOME}/.config/ooa/publish_cuts.json   # its "refuse" words (ooa_prod_staging_sync.sh) are looked for too
 REF=""
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -32,8 +33,8 @@ if [ -n "${REF}" ]; then
 else
     (cd "${HERE}" && git ls-files -z | xargs -0 cp --parents -t "${W}" 2>/dev/null)
 fi
-python3 - "${W}" "${NAMES}" <<'EOF'
-import os, re, sys
+python3 - "${W}" "${NAMES}" "${CUTS}" <<'EOF'
+import json, os, re, sys
 root, names = sys.argv[1], sys.argv[2]
 words = []
 for line in open(names, encoding='utf-8'):
@@ -42,6 +43,7 @@ for line in open(names, encoding='utf-8'):
         a = line.split('\t', 1)[0]
         if a:
             words.append(a)
+cut = [w.lower() for w in json.load(open(sys.argv[3], encoding='utf-8')).get('refuse', [])] if os.path.isfile(sys.argv[3]) else []
 # Key material: private keys, and the shapes of the provider keys OOA uses (the names of the variables are fine)
 keys = re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----|\bsk-ant-[A-Za-z0-9_-]{20,}|\bAIza[0-9A-Za-z_-]{30,}|'
                   r'\b(?:AK|PK)[A-Z0-9]{16,}\b')
@@ -61,7 +63,9 @@ for d, _, files in os.walk(root):
             text = raw.decode('utf-8')
         except UnicodeDecodeError:
             continue
-        for n, line in enumerate(text.split('\n'), 1):
+        for n, line in enumerate([rel] + text.split('\n')):
+            if any(w in line.lower() for w in cut):
+                print('PRIVATE WORD: %s:%d' % (rel, n)); hits += 1
             for w in words:
                 if w in line:
                     print('NAME: %s:%d (%s)' % (rel, n, w[:2] + '...')); hits += 1

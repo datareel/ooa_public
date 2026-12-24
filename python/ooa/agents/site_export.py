@@ -50,10 +50,13 @@ def pick(src, keys):
     return out
 
 
-def _public_decision(j):
+def _public_decision(j, reasons):
+    """The method and, for an AI core, the reason; never the context file."""
     if not isinstance(j, dict) or not isinstance(j.get('decision'), dict):
         return None
     d = pick(j['decision'], ('run', 'method', 'reason', 'spot', 'read_tag', 'call_put_ratio', 'near_tag'))
+    if not reasons:
+        d.pop('reason', None)
     return d or None
 
 
@@ -67,9 +70,11 @@ _VENDOR = re.compile(r'(claude[-_ ]?code[-_ ]?ai|gemini[-_ ]?ai[-_ ]?trader|clau
                      r'([-_ .]?[0-9][a-z0-9.\-]*)?', re.I)
 
 
-# A rules core is published under its code name (core.json "public_name", with "public_description"), never its
+# A rules core is published under its code name (core.json "public_name"), never its
 # core name, style or owner (owner 12/08/2026: the owner's name and contact stay private in core.json "owner", so a
 # contributor's core can run and publish under a code name). Without a code name it shows as "Rules Trader".
+# Its rules are private too (12/24/2026): the export holds this general description, never core.json's own texts, and
+# none of the reasons of its trades and runs, which spell the rules out.
 PUBLIC_RULES_NAME = 'Rules Trader'
 PUBLIC_RULES_DESCRIPTION = 'Fixed rules options trader: no AI, the same rules every run'
 _GENERIC = {'rules', 'core', 'trader', 'options', 'option', 'ai', 'the', 'and', 'code', 'stub', 'directional', 'premium',
@@ -157,8 +162,9 @@ def _items(v):
     return [] if v is None else [v]
 
 
-def round_trips(journal):
-    """(closed round trips oldest first, open count): each entry with what closed it, net P&L after fees, why."""
+def round_trips(journal, reasons=True):
+    """(closed round trips oldest first, open count): each entry with what closed it, net P&L after fees, why.
+    reasons False (a rules core): no entry reason, and "plan exit" without the plan's own words."""
     trips, holder, order = {}, {}, []
 
     def leg_syms(j):
@@ -167,6 +173,8 @@ def round_trips(journal):
         return [njson.value(j, 'symbol', '')]
 
     def finish(t, when, why):
+        if not reasons and why.startswith('plan exit'):
+            why = 'plan exit'
         if 'closed_reasons' in t['row']:
             if t['row']['closed_reasons'][-1] != why:
                 t['row']['closed_reasons'].append(why)
@@ -217,7 +225,7 @@ def round_trips(journal):
                     row['entry_net'] = j['net']
                 elif 'price' in j:
                     row['entry_net'] = (-1 if in_ == 'STO' else 1) * _num(j, 'price')
-                if 'reason' in d:
+                if reasons and 'reason' in d:
                     row['reason'] = d['reason']
                 t = {'row': row, 'legs': set(), 'realized': 0.0, 'fees': _num(j, 'fee'), 'closed': False}
                 for sy in syms:
@@ -296,7 +304,6 @@ def _export_core(root, prod, role, max_trades, max_runs, max_days, max_round_tri
     ai = not is_rules_backend(info.cfg.model.backend)
     mf = manifest if isinstance(manifest, dict) else {}
     code_name = scrub_text(mf['public_name']) if isinstance(mf.get('public_name'), str) else ''
-    code_desc = mf['public_description'] if isinstance(mf.get('public_description'), str) else ''
     # the code name (core.json "public_name") when set, for the AI trader too (owner 12/08/2026: "mako")
     public_name = code_name or (PUBLIC_AI_NAME if ai else PUBLIC_RULES_NAME)
     hide = private_terms(info, manifest, public_name)
@@ -305,7 +312,7 @@ def _export_core(root, prod, role, max_trades, max_runs, max_days, max_round_tri
     out['host'] = h
     out['public_names'] = 1     # the site's guard: this export already holds only public names
     core = {'name': public_name,
-            'description': PUBLIC_AI_DESCRIPTION if ai else (replace_terms(code_desc, hide, public_name) if code_desc else PUBLIC_RULES_DESCRIPTION),
+            'description': PUBLIC_AI_DESCRIPTION if ai else PUBLIC_RULES_DESCRIPTION,
             'enabled': info.enabled, 'model_kind': 'ai' if ai else 'rules'}
     core['underlyings'] = list(info.cfg.underlyings)
     core['windows'] = manifest['windows'] if isinstance(manifest, dict) and 'windows' in manifest else []
@@ -347,7 +354,7 @@ def _export_core(root, prod, role, max_trades, max_runs, max_days, max_round_tri
             t['event'] = 'fill'
             if isinstance(j.get('legs'), list):
                 t['legs'] = [_leg_row(l) for l in j['legs']]
-            d = _public_decision(j)
+            d = _public_decision(j, ai)
             if d is not None:
                 t['decision'] = d
             tq.append(t)
@@ -381,6 +388,8 @@ def _export_core(root, prod, role, max_trades, max_runs, max_days, max_round_tri
         if not isinstance(j, dict) or 'run' not in j:
             continue
         r = pick(j, ('run', 'time', 'ok', 'plan_reason', 'cost_usd'))
+        if not ai:
+            r.pop('plan_reason', None)
         placed = refused = 0
         for e in j['entries'] if isinstance(j.get('entries'), list) else []:
             if njson.value(e, 'status', '') == 'refused':
@@ -392,7 +401,7 @@ def _export_core(root, prod, role, max_trades, max_runs, max_days, max_round_tri
         while len(rq) > max_runs:
             rq.popleft()
     out['runs'] = list(reversed(rq))
-    trips, open_trips = round_trips(os.path.join(info.folder, 'journal.jsonl'))
+    trips, open_trips = round_trips(os.path.join(info.folder, 'journal.jsonl'), ai)
     if len(trips) > max_round_trips:
         trips = trips[len(trips) - max_round_trips:]
     cost_by_day = {}

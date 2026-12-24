@@ -4,8 +4,8 @@
 
 Open Options Analysis (OOA) is a C++17 options research and virtual trading system built on DataReel 7.5.2: option
 pricing, replay and live (Alpaca OPRA) market data, virtual orders with realistic fills, cash and Reg T margin
-accounts, a JSONL journal with restart recovery, C++ windows with an app launcher in osa_prod's style, and AI options
-traders in the style of OSA's AI trader cores. Every order is virtual; no order reaches a broker. Research from
+accounts, a JSONL journal with restart recovery, C++ windows with an app launcher in osa_prod's style, and model
+cores: AI options traders in the style of OSA's AI trader cores and fixed-rules cores with no AI. Every order is virtual; no order reaches a broker. Research from
 public market data, not financial advice.
 
     cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release && cmake --build cpp/build -j4
@@ -19,7 +19,7 @@ public market data, not financial advice.
 
 AI agents (and people who work with one): start with [AGENTS.md](AGENTS.md) and the task guides in
 [docs/ai/](docs/ai/README.md) for builds, setup, data connections and the AI trader backends; [llms.txt](llms.txt)
-is the index and [llms-full.txt](llms-full.txt) everything in one file.
+is the index and [llms-full.txt](llms-full.txt) has AGENTS.md and those guides in one file.
 
 ooa_prod's [docs/](docs/README.md) hold the essentials to build, run and maintain it: start with
 [docs/install.md](docs/install.md) and [docs/quickstart.md](docs/quickstart.md); every command is in
@@ -29,7 +29,7 @@ ooa_public `docs/`, with the Python development version ([docs/DEVELOPMENT_MODEL
 | Folder | What it is for |
 |---|---|
 | cpp/ | the C++ engine, windows, tests and the vendored libraries ([cpp/README.md](cpp/README.md)) |
-| automate/ | the engine, launcher, AI traders and GNOME entry scripts, example configs |
+| automate/ | the engine, launcher, cores, process manager, website publish, AI traders and GNOME entry scripts, example configs ([automate/README.md](automate/README.md)) |
 | docs/ | the build, run and maintain essentials (the full set is in ooa_public) |
 | data/samples/ | a fee schedule and OCC symbol samples |
 | python/ooa_oi/ | open interest from Yahoo (optional) |

@@ -35,18 +35,22 @@ The programs go to `cpp/bin` (`OOA_BIN_DIR` changes that):
 | Program | What it is |
 |---|---|
 | `ooa` | the command line (every command: [cli.md](cli.md)) |
+| `ooa_manager` | the process manager ([manager.md](manager.md)) |
 | `ooa_launcher` | the app launcher |
 | `ooa_manual_trader`, `ooa_portfolio`, `ooa_vol_surface`, `ooa_ai_traders` | the windows ([guides/windows.md](guides/windows.md)) |
 
-Binaries are built on each machine and never committed.
+Binaries are never committed. On a two-node setup they are built once, on the workstation, and copied to the standby,
+so both nodes run the same files ([ai/testing-and-upgrades.md](../ooa_prod/docs/ai/testing-and-upgrades.md#4-updating-a-node-that-runs-ooa)).
 
 ## Test
 
     ctest --test-dir cpp/build --output-on-failure
 
-17 suites, all expected to pass: unit tests (OCC symbols, the event queue, calendar, pricing, store, ledger, fills,
-margin), golden scenarios with hand-computed results, the CLI end to end (`tests/test_cli.sh`), the API and windows'
-data endpoints, the AI traders with a stub model, and the windows' start checks without a display
+Every suite is expected to pass: unit tests (OCC symbols, the event queue, calendar, pricing, store, ledger, fills,
+margin), golden scenarios with hand-computed results, the CLI end to end (`tests/test_cli.sh`), the quote database's copy to a
+backup node and the news reader (`tests/test_db_backup.sh`, `tests/test_osa_news.sh`), the API and windows'
+data endpoints, the AI traders with a stub model, the key store (`test_keys`, `test_keys_cli.sh`; skipped without
+EPDB's `epdb_auth_tool`), and the windows' start checks without a display
 (`tests/test_gui_start.sh`, skipped when the windows were not built). The one network test (a live Alpaca poll)
 runs only when the Alpaca keys are in the environment; otherwise it prints `skipped`. More in
 [developer.md](developer.md#testing).
@@ -66,6 +70,6 @@ Run it again after moving the repository; the entries point at `$OOA_REPO` (defa
 
 | Folder | What |
 |---|---|
-| `$OOA_DATA` (default `~/ooa_data`) | demo data, live recordings and journals, AI trader folders ([operations.md](operations.md#data-locations)) |
-| `~/.config/ooa/` | the launcher's config (`ooa_prod_launcher.cfg`), the live traders' config (`traders.json`), `ooa.env` (settings only; keys come only from the encrypted secrets store) |
+| `$OOA_DATA` (default `~/ooa_data`) | demo data, live recordings and journals, the cores, the shared feed, logs ([operations.md](operations.md#data-locations)) |
+| `~/.config/ooa/` | the launcher's config (`ooa_prod_launcher.cfg`), the live traders' config (`traders.json`), `ooa.env` (settings only), `keys/` (OOA's encrypted key store, mode 700; [keys.md](keys.md)) |
 | `~/.cache/ooa_prod_launcher/` | the output of apps started from the launcher |

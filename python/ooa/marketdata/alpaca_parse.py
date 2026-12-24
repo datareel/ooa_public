@@ -8,6 +8,7 @@ strike_window). Network code is not ported: the dev version replays recordings a
 import json
 import math
 
+from ..core.calendar import parse_time
 from ..core.contract import default_contract
 from ..core.money import llround
 from ..core.occ import parse_occ
@@ -33,6 +34,21 @@ def _px(o, k):
 def _num(o, k, default=-1):
     v = _field(o, k)
     return llround(float(v)) if _is_num(v) else default
+
+
+def quote_time(o, k, now):
+    """An exchange time ("2026-12-17T14:05:12.123456789Z", up to ns) as our Timestamp: 0 when missing or malformed,
+    never after the poll's `now` (an exchange clock ahead of ours)."""
+    s = _field(o, k)
+    if not isinstance(s, str) or len(s) < 20 or s[-1] != 'Z':
+        return 0
+    ns = 0
+    if len(s) > 20:   # the fraction: 1 to 9 digits
+        if s[19] != '.' or not 22 <= len(s) <= 30 or not all('0' <= c <= '9' for c in s[20:-1]):
+            return 0
+        ns = int(s[20:-1].ljust(9, '0'))
+    t = parse_time(s[:19] + 'Z')
+    return min(t + ns, now) if t is not None and t > 0 else 0
 
 
 def aggressor_side(trade, bid, ask):
@@ -65,7 +81,8 @@ def parse_option_snapshots(body, now):
             continue
         s = snaps[key]
         q, tr, bar = _field(s, 'latestQuote'), _field(s, 'latestTrade'), _field(s, 'dailyBar')
-        r = MarketRecord(ts=now, kind=OPTION, contract=occ, underlying=default_contract(occ).underlying)
+        r = MarketRecord(ts=now, kind=OPTION, contract=occ, underlying=default_contract(occ).underlying,
+                         quote_ts=quote_time(q, 't', now))
         r.bid, r.ask = _px(q, 'bp'), _px(q, 'ap')
         if r.bid > 0 and r.ask > 0 and r.bid > r.ask:
             r.bid, r.ask = r.ask, r.bid
@@ -89,6 +106,8 @@ def parse_stock_snapshot(body, ticker, now):
     q = _field(j, 'latestQuote')
     r.bid, r.ask = _px(q, 'bp'), _px(q, 'ap')
     r.last = _px(_field(j, 'latestTrade'), 'p')
+    # The price is the last trade, checked by the quote: as fresh as the newer of the two
+    r.quote_ts = max(quote_time(q, 't', now), quote_time(_field(j, 'latestTrade'), 't', now))
     if r.last == 0 and r.bid > 0 and r.ask > 0:
         r.last = (r.bid + r.ask) // 2
     if r.last == 0:

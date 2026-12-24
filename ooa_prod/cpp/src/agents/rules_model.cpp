@@ -40,6 +40,12 @@ J rules_params(const std::string &style, const J &params) {
   return params.is_object() ? params : J::object();
 }
 
+std::string rules_params_error(const std::string &style, const J &filled) {
+  (void)style;
+  (void)filled;
+  return "";
+}
+
 J rules_plan(const J &context, const std::string &style, const J &params) {
   (void)context;
   (void)params;

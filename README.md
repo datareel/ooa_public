@@ -10,7 +10,8 @@ Research from public market data, not financial advice.
 
 | | |
 |---|---|
-| Status | 12/09/2026: every ooa_prod module has its Python twin, each held to ooa_prod by a parity gate; release prep (DataReel 7.5.2, review fixes) |
+| Version | 2026.001-beta2 (12/24/2026; [changes](docs/changelog.md)) |
+| Status | every ooa_prod module has its Python twin, at ooa_prod 4920a49, each held to ooa_prod by a parity gate |
 | Language | Python 3 (Tk windows) |
 | Production version | ooa_prod (C++), offline copy in [ooa_prod/](ooa_prod/README_ooa_prod.md) |
 | Reads / Writes | reads `~/ooa_data` (never writes it); writes `~/ooa_public_data` |

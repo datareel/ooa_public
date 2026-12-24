@@ -110,6 +110,26 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(stub_plan(ctx, 'directional')['reason'], 'stub directional: SYN: already holding')
 
 
+class NewsTest(unittest.TestCase):
+    def test_a_news_item_counts_once(self):
+        """The reader gave the items again (OSA moved to the other computer), and one of them corrected."""
+        from ooa.agents.ai_trader import news_context
+        from ooa.core import eastern_to_utc
+
+        def item(id, minute, title, rating):
+            return json.dumps({'id': id, 'symbols': ['XYZ'], 'time': '2026-12-14T19:%02d:00Z' % minute, 'title': title, 'rating': rating}) + '\n'
+        a, b, b2 = item('a', 0, 'one', 'up_big'), item('b', 30, 'two', 'up_big'), item('b', 30, 'two, corrected', 'down_big')
+        with tempfile.TemporaryDirectory() as d:
+            items = os.path.join(d, 'news', 'osa', 'items')
+            os.makedirs(items)
+            for day, text in ((13, a), (14, a + b + a + b + b2)):
+                with open(os.path.join(items, '2026-12-%d.jsonl' % day), 'w') as f:
+                    f.write(text)
+            c = news_context(d, ['XYZ'], eastern_to_utc(Date(2026, 12, 14), 15, 0))
+            self.assertEqual(c['hot'], [{'ticker': 'XYZ', 'items_6h': 2, 'rated_up': 1, 'rated_down': 1, 'latest': 'two, corrected'}])
+            self.assertEqual(len(c['yours']['XYZ']), 2)
+
+
 class TraderTest(unittest.TestCase):
     def test_config_and_helpers(self):
         c = trader_config_from_json({'name': 'x', 'windows': ['09:30-16:15', 'bad'], 'starting_cash': '25000',
@@ -217,7 +237,7 @@ class TraderTest(unittest.TestCase):
                                    limits=RiskLimits(min_open_interest=0, min_volume=0, max_margin_pct=100))
                 run_traders_replay([t], source, SessionConfig(), d, 'prompt')
             finally:
-                del os.environ['OSA_DATA']
+                os.environ['OSA_DATA'] = '/nonexistent/ooa_test_osa_data'
             rec = json.loads(open(os.path.join(d, 'cc', 'decisions.jsonl')).readline())
             self.assertTrue(rec['ok'], rec)
             self.assertEqual([e['status'] for e in rec['entries']], ['filled', 'refused', 'filled'])

@@ -1,6 +1,6 @@
 # The website: https://ocacore.com/options/
 
-The production core posts its trades and results to the OOA pages of ocacore.com, the way OSA and OCA publish their
+The production core, and the one public AI trader beside it, post their trades and results to the OOA pages of ocacore.com, the way OSA and OCA publish their
 traders (oca_prod `automate/oca_upload.sh`): a file is written here and rsynced to the web server's data folder,
 and the site's PHP pages read it (websites repository, `datareel/ocacore/options/`).
 
@@ -18,11 +18,12 @@ Sources: `cpp/src/agents/site_export.{h,cpp}`, `ooa cores site` in `cpp/src/api/
 | `production` | the production core: name, description, rules or AI, underlyings, windows, `every_min`, account type, starting cash, limits, running, status (killed or active), the scoreboard (`score`) |
 | `account` | the last end-of-day or final snapshot: cash, equity, buying power, realized, unrealized, fees, margin, positions with marks |
 | `days` | one row per end of day (equity, realized, unrealized, fees) |
-| `trades` | fills (with legs, bid and ask at the fill, fees, realized, the method and reason of the decision) and expiry / exercise / assignment events, newest first, the latest 500 |
-| `runs` | the latest 40 model runs: time, plan, entries placed and refused, cost |
+| `trades` | fills (with legs, bid and ask at the fill, fees, realized, the method of the decision and, for an AI core, its reason) and expiry / exercise / assignment events, newest first, the latest 500 |
+| `runs` | the latest 40 model runs: time, entries placed and refused, cost and, for an AI core, its plan |
 | `validation` | every closed round trip (`round_trips`: opened, closed, method, underlying, legs, qty, entry net, realized, fees, net after fees, win / loss, what closed it), `open_trades`, and `ai_cost_by_day`; the validation and confidence pages compute from it |
 
-Only the production core is published; candidates stay private (`candidate_cores` is just their count). The file
+Only the production core and the one core marked as the public AI trader are
+published; the other candidates stay private (`candidate_cores` is just their count). The file
 is public, so it never holds local paths (decision `context_file`), keys, prompts or model identifiers. Promote
 another core and the site follows it at the next publish.
 
@@ -36,11 +37,14 @@ another core and the site follows it at the next publish.
   core.json, where they stay private:
 
       "public_name": "Falcon",
-      "public_description": "Fixed rules options trader: ...",
       "owner": {"name": "...", "email": "...", "phone": "..."}
 
   Without `public_name` a rules core shows as "Rules Trader". The core name, its style and every word of `owner`
   are replaced by the code name anywhere they appear in the export (decision reasons, descriptions).
+- **A rules core's rules are private (12/24/2026).** Its `description` is always the general "Fixed rules options
+  trader: no AI, the same rules every run" (core.json `description` and `public_description` are never exported), and
+  the export holds no `reason` or `plan_reason` of it and no plan text after "plan exit". Prices, results, methods and
+  the kind of exit stay. An AI core's reasons are still published.
 - `host.running` lists only the published core, by its public name. The export carries `"public_names": 1`; the
   site (websites `php/ocacore_public_names.php`) applies the same rules to an export without it.
 - The private admin export keeps the real names.
@@ -83,4 +87,5 @@ upload key through `drsecrets.sh upload`, retries with backoff, a time limit per
 limits, daily results), `trades.php`, `runs.php`, `validation.php` (each day's closed trades and totals against the AI cost), `confidence.php` (win rate,
 profit factor, expectancy and its t-statistic, a confidence level, results by method / exit / underlying / hold /
 entry time, and what they suggest), `status.php` (ok when the core runs and the file is under 20 minutes
-old) and `about.php`. The pages read `~/ooa_data/site/ooa_site.json` of the site owner (or `OOA_DATA`).
+old), `about.php` and `docs/` (how the options trading, the trader and the results pages work). `ai/` has the same pages
+for the AI Trader. The pages read `~/ooa_data/site/ooa_site.json` of the site owner (or `OOA_DATA`).

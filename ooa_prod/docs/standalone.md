@@ -13,7 +13,7 @@ the manager after changing it), or `ooa cores host --standalone`. Then:
 | Input | Shared with OSA (default) | Standalone |
 |---|---|---|
 | Option quotes | OOA's Alpaca option snapshots | the same |
-| Underlying prices | OSA's live minute bars, Alpaca only for the rest | Alpaca stock snapshots (one batched call per poll) |
+| Underlying prices | OSA's live bars, Alpaca only for the rest | Alpaca stock snapshots (one batched call per poll) |
 | News for the AI | OSA's news database (`automate/ooa_osa_news.sh`) | Alpaca news, every symbol (`ooa_standalone_feeds.py news`, every 120 s) |
 | Ideas for the watch list | OSA's SIP top 10 and gainers | Alpaca's most actives and top movers (`ooa_standalone_feeds.py ideas`, every 120 s) |
 | Open interest | OSA's daily chain files | Alpaca's option contracts (`ooa_standalone_feeds.py oi`, every 6 hours, the cores' underlyings) |

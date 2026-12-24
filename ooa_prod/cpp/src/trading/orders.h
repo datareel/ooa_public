@@ -133,6 +133,11 @@ struct FillConfig {
   std::int64_t min_open_interest = 0;
   std::int64_t min_volume = 0;
   bool unknown_passes = false;           // unknown OI/volume passes the floor
+  // 12/14/2026 (off: legacy): a multi-leg order on one underlying and one expiry whose payoff at expiry is bounded
+  // (a vertical, an iron condor, a butterfly) fills at a net inside that payoff range: a market order closing a
+  // $5 wide credit spread never pays more than $5, one selling a debit spread never pays to sell it. Each leg still
+  // fills at its far side; the difference goes to one leg's price. Real combo books quote inside this range.
+  bool combo_payoff_cap = false;
 };
 
 // The fill for an order against a quote: qty 0 when nothing fills
@@ -157,6 +162,9 @@ struct ComboFill {
   std::string why_not;
 };
 ComboFill simulate_combo(const Order &o, const std::vector<const QuoteUpdate *> &quotes, const FillConfig &cfg);
+// The payoff range at expiry (per share, the order's buy side: debit > 0) of a multi-leg order on one root and one
+// expiry; false when the legs differ in root or expiry or the payoff is unbounded
+bool combo_payoff_range(const Order &o, Price &lo, Price &hi);
 
 // The liquidity floor for an opening order ("" when it passes)
 std::string liquidity_floor(const QuoteUpdate &q, const FillConfig &cfg);

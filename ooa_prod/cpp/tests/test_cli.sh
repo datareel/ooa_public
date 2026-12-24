@@ -79,8 +79,20 @@ sleep 1.5
 "$OOA" cores remove n1 --root "$C" >/dev/null || fail "cores remove"
 sed -i 's/"every_min": 30/"every_min": 60/' "$C/d1/core.json"
 sleep 2.5
+"$OOA" cores host-set fees=/no/such/file --root "$C" >/dev/null 2>&1 && fail "host-set took a missing file"
+"$OOA" cores host-set max_quote_age_sec=300 --root "$C" >/dev/null 2>&1 && fail "host-set loosened without asking"
+"$OOA" cores host-set snapshot_sec=120 --root "$C" >/dev/null || fail "host-set"
+sleep 1.6
+echo '{"snapshot_sec": "often"}' > "$C/host_settings.json"
+sleep 1.6
+grep -q '"state": "stopped"' "$C/host.json" && fail "the host stopped on a wrong setting"
+"$OOA" cores reload-keys --root "$C" >/dev/null || fail "reload-keys"
+sleep 1.6
+[ -e "$C/RELOAD_KEYS" ] && fail "RELOAD_KEYS not taken"
 kill -TERM $HOST
 wait $HOST || fail "cores host exit"
+grep -q "(host) updated: snapshot_sec 300 -> 120" "$C/host.log" || fail "host.log: host-set"
+grep -q "(host) refused: host_settings.json: snapshot_sec must be" "$C/host.log" || fail "host.log: wrong host setting"
 for w in "n1 started" "n1 stopped: removed" "n1 removed: moved" "d1 updated"; do grep -q "$w" "$C/host.log" || fail "host.log: $w"; done
 grep -q '"state": "stopped"' "$C/host.json" || fail "host.json stopped"
 ok "cores host: add / remove / edit while running"

@@ -10,7 +10,7 @@ python/ooa/parity/orders_cases.py and session_cases.py (byte-identical journals)
 flow strategy (strategy.py), the ticket payoff (ticket.py), the session's preview / replace / model book / Greeks /
 restore; gate session_extra_cases.py."""
 from .orders import (FeeSchedule, FillConfig, FillDecision, ComboFill, Order, OrderLeg, OrderState, OrderType,  # noqa: F401
-                     Intent, is_open, liquidity_floor, parse_intent, side_of, simulate_combo, simulate_fill,
+                     Intent, is_open, combo_payoff_range, liquidity_floor, parse_intent, side_of, simulate_combo, simulate_fill,
                      stop_triggered, working)
 from .session import (AccountSummary, BookGreeks, OrderPreview, PreviewLeg, DividendEvent, EarlyAssignmentConfig, Journal, Mark, PositionView, Session,  # noqa: F401,E402
                       SessionConfig, load_orders_csv)

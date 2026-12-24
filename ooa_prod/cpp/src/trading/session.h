@@ -100,6 +100,12 @@ struct SessionConfig {
   double rate = 0.04;
   bool check_invariants = true;
   bool live = false;           // the clock follows the wall clock (live paper trading)
+  // The oldest option quote an order may fill on, a position may be marked at or a take profit / stop judged on
+  // (12/22/2026: in an Alpaca outage an order filled on a 345 s old quote). 0: off (replays); the live commands set 60.
+  // A stale quote keeps the order working until a fresh one comes. max_stock_age_sec: the same for stock orders,
+  // whose price may be OSA's latest bar (up to 180 s old by AlpacaConfig::bar_max_age_sec).
+  int max_quote_age_sec = 0;
+  int max_stock_age_sec = 0;
   EarlyAssignmentConfig early;
   std::vector<DividendEvent> dividends;
 };
@@ -260,6 +266,23 @@ public:
   std::vector<PositionView> positions() const;
   Mark mark(const OccSymbol &c) const;
   const QuoteUpdate *quote(const OccSymbol &c) const;
+  // Seconds since the quote was made (0: its time is unknown); stale(): older than max_quote_age_sec (off: never)
+  double quote_age_sec(const QuoteUpdate &q) const { return q.ts > 0 && now_ > q.ts ? static_cast<double>(now_ - q.ts) / 1e9 : 0; }
+  bool stale_at(const QuoteUpdate &q, Timestamp at) const {
+    return cfg_.max_quote_age_sec > 0 && q.ts > 0 && at - q.ts > static_cast<Timestamp>(cfg_.max_quote_age_sec) * kNsPerSecond;
+  }
+  bool stale(const QuoteUpdate &q) const { return stale_at(q, now_); }
+  // The live settings of a running session (the session lock held): the fees of the next fills, the oldest quotes to act on
+  void set_fees(const FeeSchedule &f) { cfg_.fees = f; }
+  void set_max_quote_age(int option_sec, int stock_sec) {
+    cfg_.max_quote_age_sec = option_sec;
+    cfg_.max_stock_age_sec = stock_sec;
+  }
+  // Live: bring now() to the wall clock (the session lock held)
+  void wall_now() {
+    if(cfg_.live) now_ = std::max(now_, clock_.now());
+  }
+  bool stock_stale(const std::string &ticker) const;
   // A stock's last quote (bid / ask may be 0: last price only); false when none was seen
   bool stock_quote(const std::string &ticker, Price &bid, Price &ask, Price &last) const;
   // The latest quote of every contract of an underlying seen so far, in OCC order
@@ -267,6 +290,8 @@ public:
   bool spot(const std::string &ticker, Price &out) const;
   Timestamp now() const { return now_; }
   const SessionConfig &config() const { return cfg_; }
+  // A core's combo_width_cap setting (12/14/2026): multi-leg fills held inside the combination's payoff range
+  void set_combo_payoff_cap(bool on) { cfg_.fill.combo_payoff_cap = on; }
   // Invariant failures seen (empty when every check passed)
   const std::vector<std::string> &violations() const { return violations_; }
   std::size_t events_run() const { return events_; }
@@ -296,6 +321,9 @@ private:
   void early_assignments(const Date &d);
   void margin_check(const Date &d);
   void work_combo(Order &o);
+  // One "quote_stale" journal line per order, the first time a stale quote keeps it from filling
+  void note_stale(const Order &o, const std::string &symbol, Timestamp quote_ts);
+  std::set<std::uint64_t> stale_noted_;
   std::string validate_combo(Order &o);
   // Stock orders (12/06/2026)
   std::string validate_stock(Order &o);
@@ -325,6 +353,7 @@ private:
   std::map<std::string, Price> spots_;
   struct StockQuote {
     Price bid = 0, ask = 0, last = 0;
+    Timestamp ts = 0;
   };
   std::map<std::string, StockQuote> stock_quotes_;   // each underlying's last bid / ask / last (stock orders)
   std::map<std::string, Timestamp> spot_times_;

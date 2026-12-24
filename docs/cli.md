@@ -36,6 +36,14 @@ Imports a CSV file (format ([reference/data_formats.md](reference/data_formats.m
     $ ooa import --csv syn.csv --db db
     imported 1365 records (store now 1365)
 
+### db
+
+    ooa db count --db DIR
+    ooa db rebuild --from QUOTES.GXD[,QUOTES.GXD] --db NEWDIR
+
+`count` prints the records of the chain store and of its index, and exits 0 when they are equal. `rebuild` makes a new store with
+its indexes from the record files of one or more others. Only in ooa_prod: the Python version has no `db` command.
+
 ### clock
 
 With `--db`, the store's first and last record; without, the wall clock in Eastern time.
@@ -168,7 +176,8 @@ out-of-the-money side) and the calendar arbitrage check. `--rate` (default 0.04)
 ### whatif
 
 The journal's positions (as of its end: stop a replay with `--until` to look at an earlier book), with spot and IV
-from the store at `--at`, repriced on a grid of spot shifts (percent) and vol shifts (points), `--days` forward.
+from the store at `--at`, repriced on a grid of spot shifts (percent, `--spot -10,-5,0,5,10`) and vol shifts (points,
+`--vol -5,0,5`), `--days` forward.
 
     $ ooa whatif --db db --journal j2.jsonl --days 1
     3 positions, 1 days forward; P&L by spot shift (rows) and vol shift (columns, points)
@@ -200,6 +209,7 @@ Live paper trading on Alpaca snapshots ([operations.md](operations.md#live-mode)
     ooa live --underlyings SPY,QQQ --journal FILE [--resume] [--record FILE.csv] [--feed indicative|opra]
              [--poll-seconds 15] [--polls N] [--minutes M] [--api-port P] [--web DIR] [--oi FILE.json]
              [--account cash|margin] [--cash N] [--fees FILE] [--strategy flow[:T1,T2]] [--smoke]
+             [--strike-pct 15] [--max-quote-age-sec 60]
 
 | Option | Meaning |
 |---|---|
@@ -208,6 +218,8 @@ Live paper trading on Alpaca snapshots ([operations.md](operations.md#live-mode)
 | `--record` | append every record to a CSV that `ooa run --data csv:` can replay |
 | `--polls`, `--minutes` | stop after N polls or M minutes (default: until Ctrl-C) |
 | `--oi` | open interest by OCC symbol from a JSON file (format ([reference/data_formats.md](reference/data_formats.md#open-interest-json))) |
+| `--strike-pct` | poll only the strikes within +/- this percent of the underlying's price (default 15; 0: every strike) |
+| `--max-quote-age-sec` | see [cores](#cores) |
 | `--smoke` | a check: one virtual BTO of a near-the-money call after the first full chain, and an STC two polls later |
 
 It prints polls, poll errors, events, orders and the account at the end; the last poll error (redacted) when there
@@ -218,7 +230,7 @@ was one.
 ### traders
 
     ooa traders run --config FILE.json --data csv:FILE|db:DIR|synthetic[:SEED] --out DIR [--until TIME] [--prompt FILE] [--fees FILE]
-    ooa traders live --config FILE.json --out DIR [--polls N] [--minutes M] [--feed opra] [--poll-seconds 15] [--prompt FILE]
+    ooa traders live --config FILE.json --out DIR [--polls N] [--minutes M] [--feed opra] [--poll-seconds 15] [--strike-pct 15] [--max-quote-age-sec 60] [--prompt FILE]
     ooa traders scoreboard --dir DIR
     ooa traders kill NAME --dir DIR [--reason TEXT]
     ooa traders resume NAME --dir DIR
@@ -234,14 +246,32 @@ scoreboard; `live` runs them together on one Alpaca poller. `--prompt` defaults 
 ### cores
 
     ooa cores list|presets|scoreboard [--root DIR]
-    ooa cores add NAME [--preset P | --file core.json] [--underlyings A,B] [--cash N] [--description T] [--disabled] [--root DIR]
+    ooa cores site [--out DIR] [--max-trades N] [--max-runs N] | admin [--data DIR] [--out DIR] [--root DIR]
+    ooa cores add NAME [--preset P [--presets FILE] | --file core.json] [--underlyings A,B] [--cash N] [--description T] [--disabled] [--root DIR]
+    ooa cores set NAME key=value ... [--allow-looser] [--root DIR]
+    ooa cores check [NAME] [--file core.json] [--root DIR]
     ooa cores show|enable|disable|remove|promote NAME [--root DIR]
-    ooa cores host [--root DIR] [--feed opra] [--poll-seconds 15] [--rescan-sec 5] [--minutes M] [--polls N] [--prompt FILE] [--strike-pct 15]
-                   [--request-poll-seconds 240] [--request-strike-pct 0] [--request-ttl-min 45]
-    ooa cores host --data csv:FILE|synthetic[:SEED] [--pace-ms N] [--root DIR]
+    ooa cores host-show | host-set key=value ... [--allow-looser] | reload-keys [--root DIR]
+    ooa cores host [--root DIR] [--feed opra] [--poll-seconds 15] [--rescan-sec 5] [--snapshot-sec 300] [--minutes M] [--polls N] [--prompt FILE] [--strike-pct 15]
+                   [--request-poll-seconds 240] [--request-strike-pct 0] [--request-ttl-min 45] [--max-quote-age-sec 60]
+                   [--shared-feed DIR|off] [--osa-data DIR] [--osa-bars DIR|off] [--db DIR|off] [--db-keep-days 90] [--db-min-free-gb 50] [--standalone]
+    ooa cores host --data csv:FILE|db:DIR|synthetic[:SEED] [--pace-ms N] [--root DIR]
 
-Model cores: several AI trader cores in one host, added, removed, edited and promoted while it runs (no restarts).
-`--root` defaults to `$OOA_DATA/cores`. Details: [cores.md](cores.md).
+Model cores: several cores (AI or fixed rules) in one host, added, removed, edited and promoted while it runs (no
+restarts). `--root` defaults to `$OOA_DATA/cores`. Details: [cores.md](cores.md). `site` and `admin` write the website
+exports ([website.md](website.md)).
+
+| `host` option | Meaning |
+|---|---|
+| `--shared-feed` | where every poll is written for other programs (default `$OOA_DATA/feed/options`; [shared_options_feed.md](shared_options_feed.md)) |
+| `--osa-data` | OSA's data folder, for open interest and prices (default `$OSA_DATA`, else `~/osa_data`) |
+| `--osa-bars` | OSA's live bar feed (default `<osa-data>/market/feed`); `off`: every stock price from Alpaca |
+| `--db`, `--db-keep-days`, `--db-min-free-gb` | the quote recorder's folder (default `$OOA_DATA/db`), the days kept, the free space it leaves |
+| `--standalone` | no OSA files; the same as `OOA_STANDALONE=1` ([standalone.md](../ooa_prod/docs/standalone.md)) |
+
+`--max-quote-age-sec N` (default 60, `0`: off; also on `ooa live` and `ooa traders live`): the oldest option quote,
+by the exchange's own time, that an order fills on, an entry is made on or a take profit / stop is judged on. Stock
+prices get 3 times as long (they may be OSA's bars). Replays (`--data`) do not use it.
 
     $ ooa cores add spy_premium --preset stub_premium --underlyings SPY
     spy_premium: added (candidate); a running host starts it at its next rescan
@@ -249,4 +279,6 @@ Model cores: several AI trader cores in one host, added, removed, edited and pro
 ## Scripts
 
 `automate/` wraps the common runs ([operations.md](operations.md#scripts)): `ooa_engine.sh demo|live`,
-`ooa_ai_traders.sh demo|live|scoreboard|kill|resume`, `ooa_cores.sh list|add|remove|host|...`, `ooa_launcher.sh`, `ooa_desktop_files.sh`.
+`ooa_ai_traders.sh demo|live|scoreboard|kill|resume`, `ooa_cores.sh list|add|remove|host|...`,
+`ooa_manager.sh ensure|start|stop|status|pause|resume|plan` ([manager.md](manager.md)), `ooa_site_publish.sh`, `ooa_launcher.sh`,
+`ooa_desktop_files.sh`. Every script: [../ooa_prod/automate/README.md](../ooa_prod/automate/README.md).

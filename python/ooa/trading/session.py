@@ -20,7 +20,7 @@ import math
 import threading
 from collections import deque
 
-from ..core.calendar import add_days, date_text, days_from_civil, eastern_iso, eastern_to_utc, parse_date, parse_time, utc_to_eastern_date, weekday
+from ..core.calendar import add_days, date_text, days_from_civil, eastern_iso, eastern_to_utc, market_close_minute, parse_date, parse_time, utc_to_eastern_date, weekday
 from ..core.clock import SimClock
 from ..core.contract import Settlement, SettlementTime, ExerciseStyle, default_contract
 from ..core.event_queue import EventQueue, EventType, OrderLegSpec, OrderSubmit, QuoteUpdate, Side, Timer  # noqa: F401
@@ -39,7 +39,7 @@ from .ticket import PayoffLeg, PayoffSummary, summarize
 from ..pricing.inputs import expiry_cutoff, years_to_expiry
 from .orders import (FeeSchedule, FillConfig, Intent, Order, OrderLeg, OrderState, OrderType, is_open, liquidity_floor,
                      parse_intent, side_of, simulate_combo, simulate_fill, stop_triggered, working)
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 INT64_MAX = (1 << 63) - 1
 
@@ -70,6 +70,12 @@ class SessionConfig:
     rate: float = 0.04
     check_invariants: bool = True
     live: bool = False   # the clock follows the wall clock (live paper trading)
+    # The oldest option quote an order may fill on, a position may be marked at or a take profit / stop judged on
+    # (12/22/2026: in an Alpaca outage an order filled on a 345 s old quote). 0: off (replays); the live commands set 60.
+    # A stale quote keeps the order working until a fresh one comes. max_stock_age_sec: the same for stock orders,
+    # whose price may be OSA's latest bar (up to 180 s old by AlpacaConfig.bar_max_age_sec).
+    max_quote_age_sec: int = 0
+    max_stock_age_sec: int = 0
     early: EarlyAssignmentConfig = field(default_factory=EarlyAssignmentConfig)
     dividends: list = field(default_factory=list)
 
@@ -213,7 +219,7 @@ def _cdiv(a, b):
 
 class Session:
     def __init__(self, cfg, journal_out, start):
-        self.cfg = cfg
+        self.cfg = replace(cfg, fill=replace(cfg.fill))   # its own: the live settings change it (set_fees, set_combo_payoff_cap)
         self.journal = Journal(journal_out)
         self.queue = EventQueue()
         self.clock = SimClock.live() if cfg.live else SimClock.replay(start)
@@ -223,6 +229,8 @@ class Session:
         self.spots = {}
         self.spot_times = {}
         self.stock_quotes = {}   # each underlying's last (bid, ask, last) (stock orders, 12/06/2026)
+        self.stock_quote_times = {}   # when each of them was made (0: unknown)
+        self._stale_noted = set()     # the orders with a quote_stale line
         self.timers = set()
         self.next_order_id = 1
         self.next_timer_id = 1
@@ -263,6 +271,44 @@ class Session:
 
     def quote(self, c):
         return self.quotes.get(c.to_compact())
+
+    # Seconds since the quote was made (0: its time is unknown); stale(): older than max_quote_age_sec (off: never)
+    def quote_age_sec(self, q):
+        return (self.now - q.ts) / 1e9 if 0 < q.ts < self.now else 0.0
+
+    def stale_at(self, q, at):
+        return self.cfg.max_quote_age_sec > 0 and q.ts > 0 and at - q.ts > self.cfg.max_quote_age_sec * K_NS_PER_SECOND
+
+    def stale(self, q):
+        return self.stale_at(q, self.now)
+
+    def stock_stale(self, ticker):
+        ts = self.stock_quote_times.get(ticker, 0)
+        return self.cfg.max_stock_age_sec > 0 and ts > 0 and self.now - ts > self.cfg.max_stock_age_sec * K_NS_PER_SECOND
+
+    # The live settings of a running session (the session lock held): the fees of the next fills, the oldest quotes to
+    # act on, a core's combo_width_cap (multi-leg fills held inside the combination's payoff range)
+    def set_fees(self, fees):
+        self.cfg.fees = fees
+
+    def set_max_quote_age(self, option_sec, stock_sec):
+        self.cfg.max_quote_age_sec, self.cfg.max_stock_age_sec = option_sec, stock_sec
+
+    def set_combo_payoff_cap(self, on):
+        self.cfg.fill.combo_payoff_cap = on
+
+    def wall_now(self):
+        """Live: bring now to the wall clock (the session lock held)."""
+        self._stamp_live()
+
+    def _note_stale(self, o, symbol, quote_ts):
+        """One "quote_stale" journal line per order, the first time a stale quote keeps it from filling."""
+        if o.id in self._stale_noted:
+            return
+        self._stale_noted.add(o.id)
+        self.journal.append(self.now, 'quote_stale', JsonObj().add('order_id', o.id).add('symbol', symbol)
+                            .add('quote_time', eastern_iso(quote_ts)).add('age_sec', _cdiv(self.now - quote_ts, K_NS_PER_SECOND))
+                            .add('reason', 'no fill on a stale quote: the order waits for a fresh one'))
 
     def quotes_of(self, underlying):
         v = [q for q in self.quotes.values() if default_contract(q.contract).underlying == underlying]
@@ -325,6 +371,7 @@ class Session:
             self.spot_times[e.payload.symbol] = self.now
             u = e.payload
             self.stock_quotes[u.symbol] = (u.bid, u.ask, u.price)
+            self.stock_quote_times[u.symbol] = u.ts
             for oid in sorted(self.orders):   # the stock orders working on this ticker
                 o = self.orders[oid]
                 if o.is_stock() and o.stock == u.symbol and working(o.state):
@@ -684,6 +731,9 @@ class Session:
         return ''
 
     def _work(self, o, q):
+        if self.stale(q):   # neither a stop nor a fill on it
+            self._note_stale(o, o.contract.to_compact(), q.ts)
+            return
         if o.type in (OrderType.STOP, OrderType.STOP_LIMIT) and not o.triggered:
             if not stop_triggered(o, q):
                 return
@@ -781,6 +831,9 @@ class Session:
         return ''
 
     def _work_stock(self, o):
+        if self.stock_stale(o.stock):
+            self._note_stale(o, o.stock, self.stock_quote_times[o.stock])
+            return
         buy = side_of(o.intent) == Side.BUY
         px = self._stock_price(o.stock, buy)
         if px <= 0:
@@ -805,6 +858,10 @@ class Session:
 
     def _work_combo(self, o):
         qs = [self.quote(l.contract) for l in o.legs]
+        for l, q in zip(o.legs, qs):
+            if q is not None and self.stale(q):   # one old leg makes the whole net old
+                self._note_stale(o, l.contract.to_compact(), q.ts)
+                return
         cf = simulate_combo(o, qs, self.cfg.fill)
         if not cf.fills:
             return
@@ -867,7 +924,9 @@ class Session:
         if name in self.timers:
             return
         self.timers.add(name)
-        self._push_timer(eastern_to_utc(d, 16, 0, 1), name)
+        # One second after the close (4:00 PM, 1:00 PM on an early close), so prints stamped at the close are seen first
+        close = market_close_minute(d)
+        self._push_timer(eastern_to_utc(d, close // 60, close % 60, 1), name)
 
     def _schedule_expiry(self, c):
         name = 'expiry:%s:%s' % (date_text(c.id.expiry), c.settle_time.value)
@@ -1027,7 +1086,7 @@ class Session:
         m = Mark()
         q = self.quote(c)
         if q is not None and q.bid > 0 and q.ask > 0:
-            m.price, m.source = _cdiv(q.bid + q.ask, 2), 'mid'
+            m.price, m.source = _cdiv(q.bid + q.ask, 2), 'stale' if self.stale(q) else 'mid'   # stale: no reason to trade
             return m
         ct = default_contract(c)
         s = self.spot(ct.underlying)

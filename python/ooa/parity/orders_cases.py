@@ -17,7 +17,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
 from ooa.core import QuoteUpdate, parse_occ  # noqa: E402
-from ooa.trading import (FeeSchedule, FillConfig, Order, OrderLeg, liquidity_floor, simulate_combo,  # noqa: E402
+from ooa.trading import (FeeSchedule, FillConfig, Order, OrderLeg, liquidity_floor, combo_payoff_range, simulate_combo,  # noqa: E402
                          simulate_fill, stop_triggered)
 
 
@@ -51,6 +51,11 @@ def make_cases(seed=20261204):
     for _ in range(1500):
         n = rnd.randint(1, 4)
         add('combo', order(n), ';'.join(rnd.choice([quote(), quote(), quote(), '-']) for _ in range(n + rnd.choice([0, 0, -1]))), cfg())
+    for _ in range(1500):   # held inside the combination's payoff range
+        n = rnd.randint(1, 4)
+        o = order(n)
+        add('range', o)
+        add('combo', o, ';'.join(quote() for _ in range(n)), cfg() + ',1')
     for _ in range(800):
         add('stop', order(), quote())
     for _ in range(800):
@@ -78,7 +83,7 @@ def quote_of(s):
 
 def cfg_of(s):
     a = s.split(',')
-    return FillConfig(int(a[0]), int(a[1]), a[2] == '1', int(a[3]), int(a[4]), a[5] == '1')
+    return FillConfig(int(a[0]), int(a[1]), a[2] == '1', int(a[3]), int(a[4]), a[5] == '1', combo_payoff_cap=len(a) > 6 and a[6] == '1')
 
 
 def answer(f):
@@ -90,6 +95,9 @@ def answer(f):
         qs = [None if p == '-' else quote_of(p) for p in f[3].split(';')] if f[3] else []
         r = simulate_combo(order_of(f[2]), qs, cfg_of(f[4]))
         return '%d,%d,%s[%s]' % (1 if r.fills else 0, r.net, r.why_not, ''.join('%d,' % p for p in r.leg_prices))
+    if c == 'range':
+        r = combo_payoff_range(order_of(f[2]))
+        return 'none' if r is None else '%d,%d' % r
     if c == 'stop':
         return '1' if stop_triggered(order_of(f[2]), quote_of(f[3])) else '0'
     if c == 'floor':

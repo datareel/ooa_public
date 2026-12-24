@@ -12,7 +12,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-from ooa.agents.osa_signals import (feed_history, feed_intraday, flow_side, osa_inputs, publish_osa_watch,  # noqa: E402
+from ooa.agents.osa_signals import (OsaFeedBar, OsaFeedSymbol, feed_history, feed_intraday, feed_technicals, flow_side, osa_inputs, publish_osa_watch,  # noqa: E402
                                     read_osa_feed, short_interest)
 from ooa.core.calendar import parse_time  # noqa: E402
 from ooa.core.event_queue import QuoteUpdate  # noqa: E402
@@ -57,7 +57,23 @@ class OsaSignalsTest(unittest.TestCase):
                 self.assertTrue(publish_osa_watch(['XYZ', 'SPY']))
                 self.assertFalse(publish_osa_watch(['SPY', 'XYZ']))
             finally:
-                del os.environ['OSA_DATA']
+                os.environ['OSA_DATA'] = '/nonexistent/ooa_test_osa_data'
+
+    def test_technicals(self):
+        s, t0 = OsaFeedSymbol(), parse_time('2026-12-14T09:30:00') // K_NS_PER_SECOND
+        now = parse_time('2026-12-14T13:00:00')
+        self.assertIsNone(feed_technicals(s, now))
+        for i in range(40):   # a steady rise
+            s.minutes[t0 + 300 * i] = OsaFeedBar(100 + i, 101 + i, 99 + i, 100.5 + i, 1000)
+        for i in range(30):
+            s.daily['2026-11-%02d' % (i + 1)] = OsaFeedBar(60 + i, 61 + i, 59 + i, 60 + i, 1000)
+        r = feed_technicals(s, now)
+        f = r['5m']
+        self.assertEqual((f['bars'], f['close'], f['state'], f['of'], f['ema9'], f['last_low'], f['prev_low']), (40, 139.5, 'bull', 5, 135.5, 138, 137))
+        self.assertNotIn('sma50', f)
+        self.assertEqual((r['15m']['bars'], r['60m']['bars'], r['60m']['state'], r['daily']['bars']), (14, 4, 'no_data', 31))
+        self.assertEqual((r['session_high'], r['session_low'], r['vwap']), (140, 99, 119.67))
+        self.assertIn('atr14_pct', r['daily'])
 
 
 if __name__ == '__main__':

@@ -81,6 +81,13 @@ TEST(expiry_cutoffs) {
   CHECK_EQ(expiry_cutoff(aapl), utc(2026, 12, 18, 21, 0));   // 4:00 PM EST
   CHECK_EQ(expiry_cutoff(spxw), utc(2026, 12, 18, 21, 0));
   CHECK_EQ(expiry_cutoff(spx), utc(2026, 12, 18, 14, 30));   // 9:30 AM EST, the opening print
+  // An early close (Christmas Eve 2026, 1:00 PM): the PM settlement is the 1:00 PM close; AM settlement unchanged
+  Contract xmas = default_contract(*parse_occ("SPY   261224C00600000"));
+  CHECK_EQ(expiry_cutoff(xmas), utc(2026, 12, 24, 18, 0));
+  CHECK(early_close_day(Date{2026, 11, 27}) && early_close_day(Date{2026, 12, 24}) && early_close_day(Date{2027, 11, 26}));
+  CHECK(!early_close_day(Date{2026, 12, 23}) && !early_close_day(Date{2027, 12, 24}));
+  CHECK_EQ(market_close_minute(Date{2026, 12, 24}), 13 * 60);
+  CHECK_EQ(market_close_minute(Date{2026, 12, 18}), 16 * 60);
   // From 9:30 AM ET on 12/11 to 4 PM ET on 12/18: 7 days 6.5 hours
   double y = years_to_expiry(utc(2026, 12, 11, 14, 30), aapl);
   CHECK(near(y, (7 * 24 + 6.5) / (365.0 * 24), 1e-12));

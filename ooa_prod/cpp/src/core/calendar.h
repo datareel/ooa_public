@@ -46,6 +46,10 @@ std::int64_t days_from_civil(const Date &d);   // 1970-01-01 = 0
 Date civil_from_days(std::int64_t days);
 int weekday(const Date &d);                    // 0 = Sunday ... 6 = Saturday
 Date add_days(const Date &d, int n);
+// NYSE early closes (1:00 PM ET: the day after Thanksgiving, Christmas Eve; from the NYSE 2026-2028 calendar). On
+// those days equity trading, and so the 4:00 PM settlement of PM settled options, ends at 1:00 PM.
+bool early_close_day(const Date &d);
+int market_close_minute(const Date &d);   // ET minutes after midnight of the stock close: 780 on an early close, else 960
 
 // True when Eastern time is on daylight saving at local wall time (d, hour)
 bool eastern_dst(const Date &d, int hour);

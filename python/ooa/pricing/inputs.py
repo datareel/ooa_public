@@ -3,8 +3,8 @@
 # Licensed under the GNU GPL v3 or later with the additional terms in
 # NOTICE. Not financial advice: for data analysis only.
 
-"""Pricing inputs (port of cpp/src/pricing/inputs): the expiry cutoff (4:00 PM ET on the expiration date, or the
-9:30 AM ET opening print for AM settled roots), ACT/365 time, a rate curve, cash dividends and their schedule.
+"""Pricing inputs (port of cpp/src/pricing/inputs): the expiry cutoff (4:00 PM ET, 1:00 PM on an early close, on the
+expiration date, or the 9:30 AM ET opening print for AM settled roots), ACT/365 time, a rate curve, cash dividends and their schedule.
 """
 import bisect
 import math
@@ -15,11 +15,12 @@ NS_PER_YEAR = 365.0 * 86400.0 * 1e9
 
 def expiry_cutoff(contract):
     """When the contract's value is fixed (ns since the epoch, UTC)."""
-    from ..core.calendar import eastern_to_utc
+    from ..core.calendar import eastern_to_utc, market_close_minute
     from ..core.contract import SettlementTime
     if contract.settle_time == SettlementTime.AM:
         return eastern_to_utc(contract.id.expiry, 9, 30)
-    return eastern_to_utc(contract.id.expiry, 16, 0)
+    close = market_close_minute(contract.id.expiry)   # 1:00 PM on an early close
+    return eastern_to_utc(contract.id.expiry, close // 60, close % 60)
 
 
 def years_between(from_ns, to_ns):

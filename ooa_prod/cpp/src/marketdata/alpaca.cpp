@@ -41,6 +41,7 @@ NOT FINANCIAL ADVICE: for data analysis only; see NOTICE.
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <thread>
 
 #include "calendar.h"
 #include "contract.h"
@@ -66,6 +67,27 @@ std::int64_t num(const nlohmann::json &o, const char *k, std::int64_t def = -1) 
 const nlohmann::json &field(const nlohmann::json &o, const char *k) {
   static const nlohmann::json none;
   return o.is_object() && o.contains(k) ? o[k] : none;
+}
+
+// An exchange time ("2026-12-17T14:05:12.123456789Z", up to ns) as our Timestamp: 0 when missing or malformed, never
+// after the poll's `now` (an exchange clock ahead of ours)
+Timestamp quote_time(const nlohmann::json &o, const char *k, Timestamp now) {
+  const auto &v = field(o, k);
+  if(!v.is_string()) return 0;
+  std::string s = v.get<std::string>();
+  if(s.size() < 20 || s.back() != 'Z') return 0;
+  std::int64_t ns = 0;
+  if(s.size() > 20) {   // the fraction: 1 to 9 digits
+    if(s[19] != '.' || s.size() < 22 || s.size() > 30) return 0;
+    std::string frac = s.substr(20, s.size() - 21);
+    for(char c : frac)
+      if(c < '0' || c > '9') return 0;
+    frac.resize(9, '0');
+    ns = std::stoll(frac);
+  }
+  Timestamp t = 0;
+  if(!parse_time(s.substr(0, 19) + "Z", t) || t <= 0) return 0;
+  return std::min(t + ns, now);
 }
 
 std::string url_part(const std::string &s) {
@@ -142,6 +164,7 @@ bool parse_option_snapshots_doc(const nlohmann::json &j, Timestamp now, std::vec
     r.kind = MarketRecord::Kind::Option;
     r.contract = *occ;
     r.underlying = default_contract(*occ).underlying;
+    r.quote_ts = quote_time(q, "t", now);
     r.bid = px(q, "bp");
     r.ask = px(q, "ap");
     if(r.bid > 0 && r.ask > 0 && r.bid > r.ask) std::swap(r.bid, r.ask);   // a crossed snapshot: never fill through it
@@ -179,6 +202,8 @@ bool parse_stock_snapshot_doc(const nlohmann::json &j, const std::string &ticker
   r.bid = px(q, "bp");
   r.ask = px(q, "ap");
   r.last = px(field(j, "latestTrade"), "p");
+  // The price is the last trade, checked by the quote: as fresh as the newer of the two
+  r.quote_ts = std::max(quote_time(q, "t", now), quote_time(field(j, "latestTrade"), "t", now));
   if(r.last == 0 && r.bid > 0 && r.ask > 0) r.last = (r.bid + r.ask) / 2;
   if(r.last == 0) {
     if(error) *error = "stock snapshot: no price for " + ticker;
@@ -217,8 +242,10 @@ AlpacaLiveSource::~AlpacaLiveSource() {
   pool_.reset();   // joins the poller
 }
 
-std::string AlpacaLiveSource::redact(std::string s) const {
-  for(const std::string &k : {key_, secret_}) {
+std::string AlpacaLiveSource::redact(std::string s, const std::vector<std::string> &used) const {
+  std::vector<std::string> ks = {key_, secret_};
+  ks.insert(ks.end(), used.begin(), used.end());   // keys of a request still out when new ones came
+  for(const std::string &k : ks) {
     if(k.empty()) continue;
     for(std::size_t p = 0; (p = s.find(k, p)) != std::string::npos; p += 10) s.replace(p, k.size(), "<redacted>");   // past each "<redacted>"
   }
@@ -228,6 +255,42 @@ std::string AlpacaLiveSource::redact(std::string s) const {
 std::string AlpacaLiveSource::last_error() const {
   std::lock_guard<std::mutex> g(mu_);
   return last_error_;
+}
+
+void AlpacaLiveSource::set_poll_settings(const AlpacaConfig &cfg) {
+  std::lock_guard<std::mutex> g(mu_);
+  pending_cfg_.reset(new AlpacaConfig(cfg));
+}
+
+void AlpacaLiveSource::set_keys(const std::string &key, const std::string &secret) {
+  std::lock_guard<std::mutex> g(mu_);
+  pending_keys_.reset(new std::pair<std::string, std::string>(key, secret));
+}
+
+void AlpacaLiveSource::take_pending() {
+  std::lock_guard<std::mutex> g(mu_);
+  if(pending_cfg_) {
+    cfg_.feed = pending_cfg_->feed;
+    cfg_.poll_seconds = pending_cfg_->poll_seconds;
+    cfg_.strike_pct = pending_cfg_->strike_pct;
+    cfg_.stale_after_sec = pending_cfg_->stale_after_sec;
+    cfg_.request_poll_seconds = pending_cfg_->request_poll_seconds;
+    cfg_.request_strike_pct = pending_cfg_->request_strike_pct;
+    pending_cfg_.reset();
+  }
+  if(pending_keys_) {
+    key_ = pending_keys_->first;
+    secret_ = pending_keys_->second;
+    pending_keys_.reset();
+  }
+}
+
+std::string alpaca_key_error(const std::string &key, const std::string &secret, const HttpGet &get) {
+  if(key.empty() || secret.empty()) return "no Alpaca key found";
+  std::string body, why;
+  const int code = get("https://data.alpaca.markets/v2/stocks/SPY/snapshot?feed=sip", {{"APCA-API-KEY-ID", key}, {"APCA-API-SECRET-KEY", secret}}, body, why);
+  if(code == 200) return "";
+  return code ? "Alpaca answered HTTP " + std::to_string(code) : "no answer from Alpaca";
 }
 
 void AlpacaLiveSource::set_underlyings(std::vector<std::string> u) {
@@ -241,12 +304,50 @@ std::vector<std::string> AlpacaLiveSource::underlyings() const {
 }
 
 
+// The length of the file's bars in seconds; the feed does not say it. steps: how often each step between two bars of one
+// symbol was seen, over all symbols of the file. One interval for the file: a symbol that trades seldom has gaps, so by
+// its own steps its bars would look longer and its price too new (12/24/2026: 30 of 561 symbols).
+// It is the shortest step that is not rare (1 in 20 of the most common one or more): a few days have a stray bar off the
+// grid, one step of 1 to 4 minutes, and the shortest step alone would make every price of the rest of that day too old.
+// That step itself must have been seen kMinSteps times, else 0 (not known): the first steps of a day can all be gaps
+// (11/22 and 11/29/2026), and too long an interval makes a price too new. The shared options collector has the same rule.
+std::int64_t osa_bar_interval(const std::map<std::int64_t, std::int64_t> &steps) {
+  constexpr std::int64_t kMinSteps = 20, kRare = 20;
+  std::int64_t most = 0;
+  for(const auto &s : steps) most = std::max(most, s.second);
+  for(const auto &s : steps)
+    if(s.second * kRare >= most) return s.second >= kMinSteps ? s.first : 0;
+  return 0;
+}
+
+// When the price of OSA's bar was true, never later than it was seen (12/24/2026: every bar was taken for a one minute
+// bar, but OSA V2 writes five minute bars, so a price was stamped up to four minutes too old).
+//   a finished bar ("f": 1): the bar's end, its start + the interval of the file's bars
+//   a bar still forming ("f": 0, or no "f"): its line was written after the file was last read, so that read is a time
+//   the price is surely not older than its writing; at the first read of a file only the bar's start is sure
+// An interval not known yet (0) makes the stamp older, never newer. So does a stray bar, one that does not start on the
+// interval's grid: its own length is not known.
+Timestamp osa_bar_price_time(const OsaBar &b, std::int64_t interval, Timestamp now) {
+  if(interval > 0 && b.start % interval != 0) interval = 0;
+  const Timestamp start = b.start * kNsPerSecond, end = start + interval * kNsPerSecond;
+  Timestamp t = start;
+  if(b.final) {
+    t = end;
+  } else {
+    t = std::max(start, b.after);
+    if(interval > 0) t = std::min(t, end);
+  }
+  return std::min({t, b.seen, now});
+}
+
 bool AlpacaLiveSource::osa_price(const std::string &u, Timestamp now, MarketRecord &out) {
   if(cfg_.osa_bars_dir.empty()) return false;
   std::string day = date_text(utc_to_eastern_date(now));
   if(day != bars_day_) {
     bars_day_ = day;
     bars_offset_ = 0;
+    bars_checked_at_ = 0;
+    bars_steps_.clear();
     bars_.clear();
   }
   // Read what was appended since the last poll (whole lines only): once a poll, not once an underlying
@@ -258,7 +359,10 @@ bool AlpacaLiveSource::osa_price(const std::string &u, Timestamp now, MarketReco
   if(in.is_open() && in) {   // (a stream never opened tests true)
     in.seekg(0, std::ios::end);
     std::uint64_t size = static_cast<std::uint64_t>(in.tellg());
-    if(size < bars_offset_) bars_offset_ = 0;   // the file was replaced
+    if(size < bars_offset_) {   // the file was replaced
+      bars_offset_ = 0;
+      bars_checked_at_ = 0;
+    }
     if(size > bars_offset_) {
       in.seekg(static_cast<std::streamoff>(bars_offset_));
       std::string chunk(size - bars_offset_, '\0');
@@ -274,21 +378,32 @@ bool AlpacaLiveSource::osa_price(const std::string &u, Timestamp now, MarketReco
           if(!j.is_object() || j.value("k", "") != "m" || !j.contains("s") || !j.contains("c") || !j["c"].is_number()) continue;
           std::int64_t ts = j.value("ts", 0LL);
           auto &b = bars_[j["s"].get<std::string>()];
-          if(ts >= b.first) b = {ts, j["c"].get<double>()};
+          if(ts < b.start) continue;
+          // The steps between two bars of one symbol, whole minutes only: osa_bar_interval has the file's interval
+          const std::int64_t step = ts - b.start;
+          if(b.start > 0 && step > 0 && step % 60 == 0) bars_steps_[step]++;
+          b.start = ts;
+          b.close = j["c"].get<double>();
+          const auto f = j.find("f");
+          b.final = f != j.end() && ((f->is_number() && f->get<double>() != 0) || (f->is_boolean() && f->get<bool>()));
+          b.after = bars_checked_at_;
+          b.seen = now;
         }
       }
     }
+    bars_checked_at_ = now;
   }
   auto it = bars_.find(u);
   if(it == bars_.end()) return false;
-  std::int64_t now_s = now / kNsPerSecond;
-  // A minute bar is stamped at its start: it is complete 60 s later
-  if(now_s - (it->second.first + 60) > cfg_.bar_max_age_sec || it->second.second <= 0) return false;
+  const OsaBar &bar = it->second;
+  const Timestamp at = osa_bar_price_time(bar, osa_bar_interval(bars_steps_), now);
+  if(now - at > static_cast<Timestamp>(cfg_.bar_max_age_sec) * kNsPerSecond || bar.close <= 0) return false;
   out = MarketRecord();
   out.ts = now;
   out.kind = MarketRecord::Kind::Underlying;
+  out.quote_ts = at;
   out.underlying = u;
-  out.last = static_cast<Price>(std::llround(it->second.second * kPriceScale));
+  out.last = static_cast<Price>(std::llround(bar.close * kPriceScale));
   from_osa_++;
   return true;
 }
@@ -361,7 +476,34 @@ void AlpacaLiveSource::share_latest(Timestamp now) {
   if(ec) fsx::remove(tmp, ec);
 }
 
+// A core's own name whose option pages keep failing: one notice when its quotes pass stale_after_sec, one when they are
+// back (the host prints them; before 12/22/2026 the log only had the day's count of poll errors)
+void AlpacaLiveSource::feed_health(const std::string &u, Timestamp now, bool ok) {
+  if(cfg_.stale_after_sec <= 0) return;
+  auto it = options_ok_.find(u);
+  if(it == options_ok_.end()) it = options_ok_.emplace(u, std::make_pair(now, false)).first;
+  std::string text;
+  if(ok) {
+    if(it->second.second) text = u + " option quotes are back (none since " + eastern_iso(it->second.first) + ")";
+    it->second = {now, false};
+  } else if(!it->second.second && now - it->second.first > static_cast<Timestamp>(cfg_.stale_after_sec) * kNsPerSecond) {
+    it->second.second = true;
+    text = u + " option quotes stale since " + eastern_iso(it->second.first) + ": " + last_error();
+  }
+  if(text.empty()) return;
+  std::lock_guard<std::mutex> g(mu_);
+  notices_.push_back(eastern_iso(now) + " " + text);
+}
+
+std::vector<std::string> AlpacaLiveSource::take_notices() {
+  std::lock_guard<std::mutex> g(mu_);
+  std::vector<std::string> n;
+  n.swap(notices_);
+  return n;
+}
+
 std::vector<MarketRecord> AlpacaLiveSource::poll_once() {
+  take_pending();
   std::vector<MarketRecord> out;
   std::vector<std::pair<std::string, std::string>> headers = {{"APCA-API-KEY-ID", key_}, {"APCA-API-SECRET-KEY", secret_}};
   Timestamp now = clock_();
@@ -453,7 +595,10 @@ std::vector<MarketRecord> AlpacaLiveSource::poll_once() {
     double spot = 0;
     if(pit != price.end()) {
       out.push_back(pit->second);
+      out.back().poll = UnderlyingQuote::Poll::More;   // its option quotes follow: no decision yet
       spot = static_cast<double>(pit->second.last) / 10000.0;
+      std::lock_guard<std::mutex> g(oi_mu_);
+      last_spot_[u] = spot;
     }
     // Near-the-money strikes only, around this poll's price (none known: every strike)
     bool requested = req_now.count(u) > 0;
@@ -474,6 +619,7 @@ std::vector<MarketRecord> AlpacaLiveSource::poll_once() {
       strikes = buf;
     }
     std::string token;
+    bool all_pages = false;
     nlohmann::json merged = nlohmann::json::object();
     int pages = 0;
     bool complete = false;
@@ -517,33 +663,152 @@ std::vector<MarketRecord> AlpacaLiveSource::poll_once() {
           }
       }
       out.insert(out.end(), std::make_move_iterator(page_rows.begin()), std::make_move_iterator(page_rows.end()));
-      if(token.empty()) break;
+      if(token.empty()) {
+        all_pages = true;
+        break;
+      }
     }
+    if(!requested) feed_health(u, now, all_pages);
     if(!cfg_.shared_dir.empty() && complete) {
       share(u, now, std::move(merged), pages, spot, window, pct, requested);
       shared_any = true;
     }
+  }
+  // The end of the poll: the first priced core name's price again, marked complete. Every quote of this poll is in
+  // before it, so the traders decide on this poll's option book, not the one before (12/22/2026)
+  for(const std::string &u : us) {
+    auto pit = price.find(u);
+    if(pit == price.end() || req_now.count(u)) continue;
+    out.push_back(pit->second);
+    out.back().poll = UnderlyingQuote::Poll::Complete;
+    break;
   }
   if(shared_any) share_latest(now);
   polls_++;
   return out;
 }
 
-void AlpacaLiveSource::loop() {
-  while(!stopping_) {
-    std::vector<MarketRecord> rows = poll_once();
-    {
-      std::lock_guard<std::mutex> g(mu_);
-      for(auto &r : rows) {
-        if(recorder_) recorder_(r);
-        inbox_.push_back(r);
+void FarRange::add(const FarRange &o) {
+  if(right != o.right) right = 'B';
+  min_days = std::min(min_days, o.min_days);
+  max_days = std::max(max_days, o.max_days);
+  min_otm_pct = std::min(min_otm_pct, o.min_otm_pct);
+  max_otm_pct = std::max(max_otm_pct, o.max_otm_pct);
+  if(o.keep_lo > 0) keep_lo = keep_lo > 0 ? std::min(keep_lo, o.keep_lo) : o.keep_lo;
+  keep_hi = std::max(keep_hi, o.keep_hi);
+}
+
+std::vector<MarketRecord> AlpacaLiveSource::far_once() {
+  std::vector<MarketRecord> out;
+  std::map<std::string, FarRange> far;
+  std::map<std::string, double> spot;
+  {
+    std::lock_guard<std::mutex> g(oi_mu_);
+    far = far_;
+    if(!far.empty()) spot = last_spot_;
+  }
+  if(far.empty()) return out;
+  std::vector<std::pair<std::string, std::string>> headers;
+  std::string feed;
+  {
+    std::lock_guard<std::mutex> g(mu_);   // the poller changes them at the start of a poll (take_pending)
+    headers = {{"APCA-API-KEY-ID", key_}, {"APCA-API-SECRET-KEY", secret_}};
+    feed = cfg_.feed;
+  }
+  for(const auto &kv : far) {
+    if(stopping_) break;
+    const std::string &u = kv.first;
+    const FarRange &f = kv.second;
+    auto sp = spot.find(u);
+    if(sp == spot.end() || !(sp->second > 0)) continue;   // no price yet: the next round
+    for(char right : {'P', 'C'}) {
+      if(f.right != 'B' && f.right != right) continue;
+      double lo = sp->second * (right == 'P' ? 1 - f.max_otm_pct / 100 : 1 + f.min_otm_pct / 100);
+      double hi = sp->second * (right == 'P' ? 1 - f.min_otm_pct / 100 : 1 + f.max_otm_pct / 100);
+      if(f.keep_lo > 0) lo = std::min(lo, f.keep_lo);
+      hi = std::max(hi, f.keep_hi);
+      std::string token;
+      for(int page = 0; page < cfg_.max_pages && !stopping_; page++) {
+        const Timestamp now = clock_();
+        const Date today = utc_to_eastern_date(now);
+        char strikes[96];
+        std::snprintf(strikes, sizeof(strikes), "&strike_price_gte=%.2f&strike_price_lte=%.2f", std::max(0.0, std::floor(lo * 100) / 100), std::ceil(hi * 100) / 100);
+        std::string url = "https://data.alpaca.markets/v1beta1/options/snapshots/" + url_part(u) + "?feed=" + url_part(feed) + "&limit=1000&type=" +
+                          (right == 'P' ? "put" : "call") + "&expiration_date_gte=" + date_text(add_days(today, f.min_days)) +
+                          "&expiration_date_lte=" + date_text(add_days(today, f.max_days)) + strikes;
+        if(!token.empty()) url += "&page_token=" + url_part(token);
+        std::string body, why, perr;
+        far_calls_++;
+        const int st = get_(url, headers, body, why);
+        std::vector<MarketRecord> rows;
+        if(st != 200 || !parse_option_snapshots(body, now, rows, &token, &perr)) {
+          errors_++;
+          std::lock_guard<std::mutex> g(mu_);
+          last_error_ = redact(u + " far chain: " + (st == 200 ? perr : st ? "HTTP " + std::to_string(st) : why), {headers[0].second, headers[1].second});
+          break;
+        }
+        std::lock_guard<std::mutex> g(oi_mu_);
+        for(MarketRecord &r : rows) {
+          r.far = true;
+          auto it = oi_.find(r.contract.to_compact());
+          if(it != oi_.end()) r.open_interest = it->second;
+          out.push_back(std::move(r));
+        }
+        if(token.empty()) break;
       }
     }
-    cv_.notify_all();
-    if(cfg_.max_polls > 0 && polls_ >= cfg_.max_polls) break;
-    std::unique_lock<std::mutex> lk(mu_);
-    cv_.wait_for(lk, std::chrono::seconds(cfg_.poll_seconds), [&] { return stopping_.load(); });
   }
+  return out;
+}
+
+// Records to next(), in one piece. A far chain's answer can come back while a newer common poll is already out: its
+// records take the time of the last records handed out, so record times never go back. How old a quote is comes from
+// its own Alpaca time (quote_ts), which stays.
+void AlpacaLiveSource::hand_out(std::vector<MarketRecord> rows, bool far) {
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    for(auto &r : rows) {
+      if(far) r.ts = handed_ts_;
+      else handed_ts_ = std::max(handed_ts_, r.ts);
+      if(recorder_) recorder_(r);
+      inbox_.push_back(std::move(r));
+    }
+  }
+  cv_.notify_all();
+}
+
+// The far chains on their own thread (12/23/2026): asked once after every common poll. A slow or failed answer costs
+// the far quotes only: the common poll never waits for it. One round at a time; a poll that ends during a round asks
+// for one more round after it, not for one each.
+void AlpacaLiveSource::far_loop() {
+  while(true) {
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      far_cv_.wait(lk, [&] { return far_due_ || far_stop_; });
+      if(far_stop_) return;
+      far_due_ = false;
+    }
+    hand_out(far_once(), true);
+  }
+}
+
+void AlpacaLiveSource::loop() {
+  std::thread far([this] { far_loop(); });
+  while(!stopping_) {
+    hand_out(poll_once(), false);
+    if(cfg_.max_polls > 0 && polls_ >= cfg_.max_polls) break;
+    const auto next_poll = std::chrono::steady_clock::now() + std::chrono::seconds(cfg_.poll_seconds);
+    std::unique_lock<std::mutex> lk(mu_);
+    far_due_ = true;   // the common poll is out: its prices place the far strikes
+    far_cv_.notify_one();
+    cv_.wait_until(lk, next_poll, [&] { return stopping_.load(); });
+  }
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    far_stop_ = true;
+  }
+  far_cv_.notify_one();
+  far.join();   // a request still out ends at the HTTP time limit
   done_ = true;
   cv_.notify_all();
 }

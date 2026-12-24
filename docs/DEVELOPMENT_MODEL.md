@@ -21,7 +21,7 @@ GitHub backup the owner pushes by hand.
 
 | Folder | What it holds |
 |---|---|
-| `python/` | the development version, package `ooa` (being ported, see below), and its unit tests |
+| `python/` | the development version, package `ooa` (every module ported, see below), and its unit tests |
 | `automate/` | the scripts that run the dev version, the staging sync, and `tests/` (the parity gates and script tests) |
 | `bash/` | environment setup and small helpers |
 | `cpp/` | C++ the Python needs: `parity/`, the C++ sides of the parity gates; the production C++ is in `ooa_prod/` |
@@ -31,8 +31,8 @@ GitHub backup the owner pushes by hand.
 
 ## Porting the C++ to Python first
 
-OOA was built in C++ first (phases 0-7 and model cores, 11/27-12/02/2026). So ooa_public starts by porting that C++
-to Python, one module at a time, each proven against the C++ before the next:
+OOA was built in C++ first (phases 0-7 and model cores, 11/27-12/02/2026). So ooa_public started by porting that C++
+to Python, one module at a time, each proven against the C++ before the next. The port was finished on 12/04/2026:
 
 | Step | Python module | From ooa_prod | Status |
 |---|---|---|---|
@@ -41,9 +41,12 @@ to Python, one module at a time, each proven against the C++ before the next:
 | 3 | `ooa.store`, `ooa.marketdata` | the chain store and data formats, quote CSV and replay sources | `ooa.marketdata` ported 12/04/2026 (records, CSV, replay sources, synthetic generator, Alpaca snapshot parsing, open interest), parity byte-equal (1,435 cases); `ooa.store` (SQLite, the same records, orders and queries as ooa_prod's DataReel store) parity byte-equal (120 stores, 21,333 records answered) |
 | 4 | `ooa.trading` | orders, fills at the ask (buys) and the bid (sells), never the mid; stops, combos, expiry and assignment | 4a `ooa.portfolio` (ledger: double entry, FIFO lots; Reg T strategy-based margin) ported 12/04/2026, parity byte-equal (1,000 cases); 4b `ooa.trading.orders` (orders, the fill simulator, combos, stops, the liquidity floor, fees) parity byte-equal (6,600 cases); 4c `ooa.trading.session` + `python3 -m ooa.trading.run` (ooa_prod's `ooa run`): 400 replays with byte-identical journals (12,562 lines). Preview, replace, Greeks, model book and live mode come with step 5 |
 | 5 | `ooa.portfolio`, `ooa.trading` | analytics, restart recovery, reports; then preview / replace, Greeks, the model book, strategies | 5a `ooa.portfolio.analytics` (model value, Greek attribution, what-if), `ooa.trading.recovery` and `ooa.trading.report` ported 12/04/2026: analytics parity byte-equal (3,400 cases, 22,131 numbers), `ooa recover` / `ooa report` byte-identical on 2,472 journals as written and damaged; 5b the strategy hook and flow strategy (`--strategy flow`), the ticket payoff, and the session's preview, replace, model book, Greeks, submit / cancel now, snapshot now and restore, 12/04/2026: session journals with the strategy and the session helpers gate (probes in the hook and between partial runs, restarts from cut journals) byte-identical |
-| 6 | `ooa.replay` | the EOD replay end to end, writing the same journal | |
+| 6 | `ooa.replay` | the EOD replay end to end, writing the same journal | done as `ooa.trading.run` and `ooa.agents` in steps 4c to 5d |
 | 7 | `ooa.agents` | the AI traders, risk gate, decision records, scoreboard and model cores | 5c (12/04/2026): model backends, the AI trader and risk gate, AI policy, scoreboard, replays, `python3 -m ooa.agents.traders`: trader folders byte-identical with ooa_prod's `ooa traders run`; 5d: the model cores (registry, replay host, `python3 -m ooa.agents.cores_cli`) and the website / admin exports byte-identical; live polling in the host comes with step 8 |
 | 8 | `ooa.api`, Tk windows | the local API and Tk versions of the windows, as osa_public has them | 6a `ooa.api.http_api` ported 12/04/2026: 1,417 requests on 40 served replays byte-identical with ooa_prod's API; 6b the live poller, unusual activity, quote recorder and live cores host (60 live-data scenarios identical); 6c the Tk windows (`ooa.gui`), checked by `--dump` against both engines and by snapshots beside the C++ windows. The port is complete |
+
+The twin was brought up to ooa_prod 4920a49 on 12/24/2026 (early closes, fresh quotes, the loss fix settings, cores and
+host settings without a restart, premium budgets, the far chain, the recovery fix): [changelog.md](changelog.md).
 
 After the port, new work goes the OSA way: Python first, then C++.
 

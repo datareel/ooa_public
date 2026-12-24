@@ -1,6 +1,6 @@
 # python
 
-The Python development version of OOA, package `ooa`. It is ported from ooa_prod's C++ one module at a time, each
+The Python development version of OOA, package `ooa`. It was ported from ooa_prod's C++ one module at a time (finished 12/04/2026), each
 checked against the C++ by the parity gate (`automate/tests/run_ooa_parity_tests.sh`). See
 [../docs/DEVELOPMENT_MODEL.md](../docs/DEVELOPMENT_MODEL.md).
 
@@ -19,7 +19,7 @@ checked against the C++ by the parity gate (`automate/tests/run_ooa_parity_tests
 | ooa/parity/ | the Python side of the parity gates: case generators and checkers |
 | tests/ | unit tests (unittest), the C++ tests' cases ported |
 
-Every module is ported (12/04/2026) and held to ooa_prod by its parity gate (byte-equal results).
+Every module is ported (12/04/2026; at ooa_prod 4920a49 since 12/24/2026) and held to ooa_prod by its parity gate (byte-equal results).
 
     automate/tests/run_ooa_python_tests.sh
     automate/tests/run_ooa_parity_tests.sh

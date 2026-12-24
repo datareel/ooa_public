@@ -53,6 +53,20 @@ def add_days(d, n):
     return civil_from_days(days_from_civil(d) + n)
 
 
+# NYSE early closes (1:00 PM ET: the day after Thanksgiving, Christmas Eve; from the NYSE 2026-2028 calendar). On
+# those days equity trading, and so the 4:00 PM settlement of PM settled options, ends at 1:00 PM.
+_EARLY_CLOSES = ((2026, 11, 27), (2026, 12, 24), (2027, 11, 26), (2028, 11, 24))
+
+
+def early_close_day(d):
+    return (d.year, d.month, d.day) in _EARLY_CLOSES
+
+
+def market_close_minute(d):
+    """ET minutes after midnight of the stock close: 780 on an early close, else 960."""
+    return 13 * 60 if early_close_day(d) else 16 * 60
+
+
 def _nth_sunday(year, month, n):
     w = weekday(Date(year, month, 1))
     return Date(year, month, 1 + (7 - w) % 7 + 7 * (n - 1))

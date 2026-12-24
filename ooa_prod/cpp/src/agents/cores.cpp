@@ -41,6 +41,7 @@ NOT FINANCIAL ADVICE: for data analysis only; see NOTICE.
 
 #include "calendar.h"
 #include "clock.h"
+#include "core_manifest.h"
 #include "recovery.h"
 
 namespace fs = std::filesystem;
@@ -93,6 +94,30 @@ bool set_error(std::string *error, const std::string &why) {
   return false;
 }
 
+// What a core's journal still holds ("2 positions and 1 working order"), "" when nothing (or it does not recover)
+std::string journal_holds(const fs::path &journal) {
+  std::error_code ec;
+  if(!fs::exists(journal, ec) || fs::file_size(journal, ec) == 0) return "";
+  Recovered rec;
+  if(!recover_journal(journal.string(), rec, nullptr)) return "";
+  const std::size_t n = rec.ledger.open_instruments().size();
+  auto many = [](std::size_t k, const char *what) { return std::to_string(k) + " " + what + (k == 1 ? "" : "s"); };
+  std::string out;
+  if(n) out = many(n, "position");
+  if(!rec.working.empty()) out += (out.empty() ? "" : " and ") + many(rec.working.size(), "working order");
+  return out;
+}
+
+// A session's lock when it is free within ~50 ms: a session holds it for microseconds per market record, but for the
+// whole of a model run (seconds to minutes), which the host's main loop must not wait out
+bool lock_soon(std::unique_lock<std::mutex> &l, int ms = 250) {
+  for(int i = 0; i < ms; i++) {
+    if(l.try_lock()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return false;
+}
+
 }  // namespace
 
 bool valid_core_name(const std::string &name) {
@@ -122,17 +147,19 @@ bool read_core(const std::string &root, const std::string &name, CoreInfo &out, 
     out.error = "core.json is not a JSON object";
     return true;
   }
-  out.enabled = j.value("enabled", true);
-  out.removed = j.value("removed", false);
-  out.description = j.value("description", std::string());
+  // One of the wrong type is named by check_core_manifest below; it neither enables nor removes a core
+  auto flag = [&](const char *k, bool dflt) { return !j.contains(k) ? dflt : j[k].is_boolean() ? j[k].get<bool>() : false; };
+  out.enabled = flag("enabled", true);
+  out.removed = flag("removed", false);
+  if(j.contains("description") && j["description"].is_string()) out.description = j["description"].get<std::string>();
   if(j.contains("broker") && !j["broker"].is_null()) {
     out.broker = j["broker"];
     if(!out.broker.is_object()) out.error = "core.json \"broker\" must be an object";
   }
-  out.cfg = trader_config_from_json(j);
+  if(out.error.empty()) out.error = check_core_manifest(j);
+  if(out.error.empty()) out.cfg = trader_config_from_json(j);
   out.cfg.name = name;
   out.cfg.enabled = out.enabled;
-  if(out.cfg.underlyings.empty() && out.error.empty()) out.error = "core.json has no underlyings";
   return true;
 }
 
@@ -156,8 +183,8 @@ bool core_add(const std::string &root, const std::string &name, J manifest, std:
   if(fs::exists(folder / "core.json")) return set_error(error, "core " + name + " already exists");
   manifest["name"] = name;
   if(!manifest.contains("enabled")) manifest["enabled"] = true;
-  AiTraderConfig check = trader_config_from_json(manifest);
-  if(check.underlyings.empty()) return set_error(error, "a core needs underlyings");
+  std::string bad = check_core_manifest(manifest);
+  if(!bad.empty()) return set_error(error, bad);
   std::error_code ec;
   fs::create_directories(folder, ec);
   if(ec) return set_error(error, "cannot create " + folder.string() + ": " + ec.message());
@@ -176,6 +203,34 @@ bool core_set_enabled(const std::string &root, const std::string &name, bool ena
   return write_atomic(fs::path(c.folder) / "core.json", j.dump(2) + "\n", error);
 }
 
+bool core_set(const std::string &root, const std::string &name, const std::vector<std::pair<std::string, std::string>> &settings,
+              bool allow_looser, J *done, std::string *error) {
+  CoreInfo c;
+  if(!read_core(root, name, c, error)) return false;
+  const J before = J::parse(c.manifest_text, nullptr, false);
+  if(!before.is_object()) return set_error(error, name + ": core.json is not a JSON object");
+  J j = before;
+  for(const auto &kv : settings) {
+    if(kv.first == "name" || kv.first == "removed") return set_error(error, kv.first + " is not set here (ooa cores add, remove)");
+    if(!set_setting(j, kv.first, kv.second, error)) return false;
+  }
+  std::string bad = check_core_manifest(j);
+  if(!bad.empty()) return set_error(error, name + ": " + bad);
+  for(const auto &kv : settings)
+    if(kv.first.find('.') == std::string::npos && !before.contains(kv.first))
+      for(const std::string &u : unknown_core_settings(j))
+        if(u == kv.first) return set_error(error, u + " is not a setting of a core");
+  if(check_core_manifest(before).empty()) {   // a broken file is only repaired: there is nothing to compare with
+    const LimitChanges l = limit_changes(before, j);
+    std::string t;
+    for(const std::string &s : l.loosened) t += (t.empty() ? "" : "; ") + s;
+    if(!l.silent.empty()) return set_error(error, "this would loosen a risk limit through its default: " + l.silent[0] + " (write the value)");
+    if(!t.empty() && !allow_looser) return set_error(error, "this loosens a risk limit: " + t + " (add --allow-looser to do it)");
+  }
+  if(done) *done = manifest_diff(before, j);
+  return write_atomic(fs::path(c.folder) / "core.json", j.dump(2) + "\n", error);
+}
+
 bool core_remove(const std::string &root, const std::string &name, std::string *error) {
   CoreInfo c;
   if(!read_core(root, name, c, error)) return false;
@@ -190,6 +245,8 @@ bool core_move_removed(const std::string &root, const std::string &name, std::st
   CoreInfo c;
   if(!read_core(root, name, c, error)) return false;
   if(!c.removed) return set_error(error, name + " is not removed");
+  std::string held = journal_holds(fs::path(c.folder) / "journal.jsonl");
+  if(!held.empty()) return set_error(error, name + " still holds " + held + ": the host manages it until it holds nothing, then moves it");
   fs::path dest_dir = fs::path(root) / "_removed";
   std::error_code ec;
   fs::create_directories(dest_dir, ec);
@@ -246,11 +303,56 @@ void CoreHost::log(const Change &c) {
   std::ofstream((fs::path(root_) / "host.log").string(), std::ios::app)
       << eastern_iso(SimClock::system_wall()).substr(0, 19) << " " << c.core << " " << c.action
       << (c.detail.empty() ? "" : ": " + c.detail) << "\n";
+  J j = {{"time", eastern_iso(SimClock::system_wall()).substr(0, 19)}, {"core", c.core}, {"action", c.action}, {"detail", c.detail}};
+  if(!c.settings.is_null()) j["settings"] = c.settings;
+  std::ofstream((fs::path(root_) / "changes.jsonl").string(), std::ios::app) << j.dump() << "\n";
+}
+
+bool CoreHost::flat(Running &r) {
+  std::unique_lock<std::mutex> sl(r.session->mutex(), std::defer_lock);
+  if(!lock_soon(sl, 2000)) return false;
+  for(const PositionView &p : r.session->positions())
+    if(p.qty != 0) return false;
+  for(const auto &kv : r.session->orders())
+    if(working(kv.second.state)) return false;
+  return true;
+}
+
+bool CoreHost::holds_something(const CoreInfo &c) {
+  const fs::path j = fs::path(c.folder) / "journal.jsonl";
+  std::error_code ec;
+  const auto size = fs::file_size(j, ec);
+  if(ec) return false;
+  const std::string stamp = std::to_string(size) + " " + std::to_string(fs::last_write_time(j, ec).time_since_epoch().count());
+  auto &h = held_[c.name];
+  if(h.first != stamp) h = {stamp, !journal_holds(j).empty()};
+  return h.second;
+}
+
+std::string CoreHost::apply_edit(Running &r, const CoreInfo &c, std::vector<Change> &changes) {
+  const J before = J::parse(r.manifest_text, nullptr, false), after = J::parse(c.manifest_text, nullptr, false);
+  // The account's own settings cannot change under its history
+  const AiTraderConfig &now = r.trader->config();
+  if(now.starting_cash != c.cfg.starting_cash || now.account_type != c.cfg.account_type)
+    return "starting_cash and account_type belong to the account (its history): add a new core for a new account";
+  const LimitChanges lim = limit_changes(before, after);
+  if(!lim.silent.empty()) return "a risk limit would be loosened by its default: " + lim.silent[0] + " (write the value in core.json)";
+  Change ch{c.name, "updated", "core.json applied in place", manifest_diff(before, after)};
+  const std::string b = c.broker.is_null() ? "" : c.broker.dump();
+  if(b != r.broker_text) ch.detail = "core.json applied in place; its \"broker\" change waits for this core's next start (disable, then enable; the host runs on)";
+  for(const std::string &l : lim.loosened) ch.detail += "; LOOSER " + l;
+  for(const std::string &u : unknown_core_settings(after)) ch.detail += "; not a setting: " + u;
+  r.trader->update_config(c.cfg);
+  r.manifest_text = c.manifest_text;
+  write_atomic(fs::path(c.folder) / "core.applied.json", c.manifest_text, nullptr);
+  changes.push_back(ch);
+  return "";
 }
 
 bool CoreHost::start(const CoreInfo &c, std::string &why) {
   std::unique_ptr<Running> r(new Running);
   r->name = c.name;
+  r->shared = shared_;
   r->manifest_text = c.manifest_text;
   fs::path jpath = fs::path(c.folder) / "journal.jsonl";
   std::error_code ec;
@@ -262,7 +364,8 @@ bool CoreHost::start(const CoreInfo &c, std::string &why) {
       why = "journal does not recover: " + err;
       return false;
     }
-    if(!rec.ok()) {
+    // A new core stopped hard before its first snapshot has none to compare with: its books come from its fills
+    if(!rec.mismatches.empty()) {
       why = "journal recovery check failed: " + rec.check_json().dump();
       return false;
     }
@@ -314,79 +417,168 @@ void CoreHost::stop(Running &r) {
   if(r.thread.joinable()) r.thread.join();
 }
 
+void CoreHost::set_shared(const SessionConfig &base, const std::string &prompt) {
+  std::lock_guard<std::mutex> scan(scan_mu_);
+  base_.fees = base.fees;
+  base_.max_quote_age_sec = base.max_quote_age_sec;
+  base_.max_stock_age_sec = base.max_stock_age_sec;
+  prompt_ = prompt;
+  shared_++;
+  std::vector<Running *> rs;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    for(auto &kv : running_) rs.push_back(kv.second.get());
+  }
+  for(Running *r : rs) give_shared(*r);
+}
+
+bool CoreHost::give_shared(Running &r) {
+  if(r.shared == shared_) return true;
+  std::unique_lock<std::mutex> sl(r.session->mutex(), std::defer_lock);
+  if(!lock_soon(sl)) return false;
+  r.session->set_fees(base_.fees);
+  r.session->set_max_quote_age(base_.max_quote_age_sec, base_.max_stock_age_sec);
+  r.trader->set_prompt(prompt_);
+  r.shared = shared_;
+  return true;
+}
+
 std::vector<CoreHost::Change> CoreHost::rescan() {
   std::lock_guard<std::mutex> scan(scan_mu_);
   std::vector<Change> changes;
-  std::map<std::string, CoreInfo> wanted;
-  std::set<std::string> listed;
-  std::vector<std::string> removed;
-  for(CoreInfo &c : list_cores(root_)) {
-    listed.insert(c.name);
-    if(c.removed) {
-      removed.push_back(c.name);
-      continue;
-    }
-    if(!c.error.empty()) {
-      if(refused_[c.name] != c.error) changes.push_back({c.name, "refused", c.error});
-      refused_[c.name] = c.error;
-      continue;
-    }
-    if(c.enabled) wanted[c.name] = c;
+  std::map<std::string, CoreInfo> listed;
+  std::map<std::string, Running *> run;
+  for(CoreInfo &c : list_cores(root_)) listed[c.name] = c;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    for(auto &kv : running_) run[kv.first] = kv.second.get();
   }
-  for(auto it = refused_.begin(); it != refused_.end();)   // forget cores that are fixed or gone
-    if(!listed.count(it->first) || wanted.count(it->first)) it = refused_.erase(it);
-    else ++it;
-  // Stop the cores that were removed or disabled
+  auto refuse = [&](const std::string &name, const std::string &why) {   // said once until it changes
+    if(refused_[name] != why) changes.push_back({name, "refused", why, J()});
+    refused_[name] = why;
+  };
+  // The cores that run: edited, drained or stopped. Each is asked only when it is free: one busy in a model run is
+  // looked at again at the next rescan, and the others do not wait for it
+  std::vector<std::string> stop_now;
+  for(auto &kv : run) {
+    Running &r = *kv.second;
+    give_shared(r);
+    auto it = listed.find(kv.first);
+    const bool gone = it == listed.end() || it->second.removed;
+    if(!gone && !it->second.error.empty()) {   // a wrong edit: the core runs on with the settings it has
+      if(r.refused_text != it->second.manifest_text) changes.push_back({kv.first, "refused", it->second.error + "; it runs on with its settings", J()});
+      r.refused_text = it->second.manifest_text;
+      refused_[kv.first] = it->second.error;
+      continue;
+    }
+    if(gone || !it->second.enabled) {
+      r.trader->stop_entries();
+      if(flat(r)) {
+        stop_now.push_back(kv.first);
+        continue;
+      }
+      if(!r.draining) {
+        std::unique_lock<std::mutex> sl(r.session->mutex(), std::defer_lock);
+        if(!lock_soon(sl)) continue;
+        sl.unlock();
+        r.trader->set_draining(true);
+        r.draining = true;
+        if(flat(r)) stop_now.push_back(kv.first);   // only waiting entry orders, cancelled now
+        else changes.push_back({kv.first, "draining", std::string(gone ? "removed" : "disabled") + ": no new entries; it stops when what it holds is closed", J()});
+      }
+      continue;
+    }
+    std::unique_lock<std::mutex> sl(r.session->mutex(), std::defer_lock);
+    if(!lock_soon(sl)) continue;
+    sl.unlock();
+    if(r.manifest_text != it->second.manifest_text && r.refused_text != it->second.manifest_text) {
+      std::string bad = apply_edit(r, it->second, changes);
+      if(!bad.empty()) {
+        r.refused_text = it->second.manifest_text;
+        refused_[kv.first] = bad;
+        changes.push_back({kv.first, "refused", bad + "; it runs on with its settings", J()});
+      } else {
+        r.refused_text.clear();
+        refused_.erase(kv.first);
+      }
+    } else if(r.manifest_text == it->second.manifest_text) {
+      r.refused_text.clear();
+      refused_.erase(kv.first);
+    }
+    if(r.draining || r.trader->draining()) {   // enabled again
+      r.trader->set_draining(false);
+      if(r.draining) changes.push_back({kv.first, "resumed", "enabled again: it plans new entries", J()});
+      r.draining = false;
+    }
+  }
   std::vector<std::unique_ptr<Running>> stopping;
   {
     std::lock_guard<std::mutex> g(mu_);
-    for(auto it = running_.begin(); it != running_.end();)
-      if(!wanted.count(it->first)) {
-        stopping.push_back(std::move(it->second));
-        it = running_.erase(it);
-      } else {
-        ++it;
-      }
+    for(const std::string &n : stop_now) {
+      stopping.push_back(std::move(running_[n]));
+      running_.erase(n);
+    }
   }
   for(auto &r : stopping) {
     stop(*r);
-    bool gone = !listed.count(r->name) || std::find(removed.begin(), removed.end(), r->name) != removed.end();
-    changes.push_back({r->name, "stopped", gone ? "removed" : "disabled"});
+    auto it = listed.find(r->name);
+    changes.push_back({r->name, "stopped", it == listed.end() || it->second.removed ? "removed" : "disabled", J()});
+    run.erase(r->name);
   }
-  // Removed cores are moved out once they stopped
-  for(const std::string &n : removed) {
-    std::string to, why;
-    if(core_move_removed(root_, n, &to, &why)) changes.push_back({n, "removed", "moved to " + to});
-    else changes.push_back({n, "refused", why});
-  }
-  // Update edited cores in place, start new ones
-  for(auto &kv : wanted) {
-    Running *r = nullptr;
-    {
-      std::lock_guard<std::mutex> g(mu_);
-      auto it = running_.find(kv.first);
-      if(it != running_.end()) r = it->second.get();
+  // The cores that do not run: started, or a removed one moved out
+  for(auto &kv : listed) {
+    const CoreInfo &c = kv.second;
+    if(run.count(kv.first)) continue;
+    const bool wanted = c.enabled && !c.removed;
+    if(wanted && !c.error.empty()) {
+      refuse(kv.first, c.error);
+      continue;
     }
-    if(r) {
-      if(r->manifest_text != kv.second.manifest_text) {
-        r->trader->update_config(kv.second.cfg);
-        r->manifest_text = kv.second.manifest_text;
-        std::string b = kv.second.broker.is_null() ? "" : kv.second.broker.dump();
-        changes.push_back({kv.first, "updated", b != r->broker_text
-                                                    ? "core.json applied in place; its \"broker\" change waits for the next start (disable, then enable)"
-                                                    : "core.json applied in place"});
+    // Removed or disabled with something still held (a restart while it drained): it runs on, draining
+    const bool drain = !wanted && c.error.empty() && holds_something(c);
+    if(wanted || drain) {
+      std::string why;
+      if(start(c, why)) {
+        refused_.erase(kv.first);
+        changes.push_back({kv.first, "started", why, J()});
+        if(drain) {
+          std::lock_guard<std::mutex> g(mu_);
+          Running &r = *running_[kv.first];
+          r.trader->set_draining(true);
+          r.draining = true;
+          changes.push_back({kv.first, "draining", std::string(c.removed ? "removed" : "disabled") + ": no new entries; it stops when what it holds is closed", J()});
+        }
+        // An edit made while no host ran is on record too
+        const fs::path applied = fs::path(c.folder) / "core.applied.json";
+        const J before = J::parse(slurp(applied), nullptr, false), after = J::parse(c.manifest_text, nullptr, false);
+        if(before.is_object() && before != after) {
+          Change ch{kv.first, "updated", "core.json was edited while it did not run", manifest_diff(before, after)};
+          if(check_core_manifest(before).empty())
+            for(const std::string &l : limit_changes(before, after).loosened) ch.detail += "; LOOSER " + l;
+          changes.push_back(ch);
+        }
+        if(before != after) write_atomic(applied, c.manifest_text, nullptr);
+      } else {
+        refuse(kv.first, why);
       }
       continue;
     }
-    std::string why;
-    if(start(kv.second, why)) {
+    if(!c.removed) {
+      if(!c.error.empty()) refuse(kv.first, c.error);
+      else refused_.erase(kv.first);
+      continue;
+    }
+    std::string to, why;
+    if(core_move_removed(root_, kv.first, &to, &why)) {
       refused_.erase(kv.first);
-      changes.push_back({kv.first, "started", why});
-    } else if(refused_[kv.first] != why) {
-      refused_[kv.first] = why;
-      changes.push_back({kv.first, "refused", why});
+      changes.push_back({kv.first, "removed", "moved to " + to, J()});
+    } else {
+      refuse(kv.first, why);
     }
   }
+  for(auto it = refused_.begin(); it != refused_.end();)   // forget cores that are gone
+    if(!listed.count(it->first)) it = refused_.erase(it);
+    else ++it;
   for(const Change &c : changes) log(c);
   write_status();
   return changes;
@@ -394,28 +586,79 @@ std::vector<CoreHost::Change> CoreHost::rescan() {
 
 void CoreHost::feed(const MarketRecord &r) {
   std::lock_guard<std::mutex> g(mu_);
-  for(auto &kv : running_) kv.second->queue->push(r);
+  for(auto &kv : running_)
+    if(!r.far || kv.second->far.count(r.underlying)) kv.second->queue->push(r);
+}
+
+std::map<std::string, FarRange> CoreHost::far_ranges(int common_max_days) {
+  std::map<std::string, FarRange> all;
+  const Date today = utc_to_eastern_date(clock_());
+  std::lock_guard<std::mutex> scan(scan_mu_);
+  std::vector<Running *> rs;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    for(auto &kv : running_) rs.push_back(kv.second.get());
+  }
+  for(Running *r : rs) {
+    std::map<std::string, FarRange> own;
+    std::unique_lock<std::mutex> sl(r->session->mutex(), std::defer_lock);
+    if(!lock_soon(sl)) {   // busy: what it had
+      own = r->far;
+    } else {
+      const FarChain &f = r->trader->config().far;
+      if(f.on)
+        for(const std::string &u : r->trader->config().underlyings) {
+          FarRange x;
+          x.right = f.right;
+          x.min_days = f.min_days;
+          x.max_days = f.max_days;
+          x.min_otm_pct = f.min_otm_pct;
+          x.max_otm_pct = f.max_otm_pct;
+          own[u] = x;
+        }
+      for(const PositionView &p : r->session->positions()) {
+        if(p.qty == 0 || p.instrument.rfind("O:", 0) != 0) continue;
+        const auto occ = parse_occ(p.instrument.substr(2));
+        if(!occ) continue;
+        const int days = static_cast<int>(days_from_civil(occ->expiry) - days_from_civil(today));
+        if(days <= common_max_days) continue;
+        FarRange x;   // its own expiration and strike, whatever far_chain says now
+        x.right = occ->right == OptionRight::Put ? 'P' : 'C';
+        x.min_days = x.max_days = days;
+        x.min_otm_pct = x.max_otm_pct = 20;
+        x.keep_lo = x.keep_hi = occ->strike_milli / 1000.0;
+        const std::string u = default_contract(*occ).underlying;
+        if(own.count(u)) own[u].add(x);
+        else own[u] = x;
+      }
+    }
+    for(const auto &kv : own) {
+      if(all.count(kv.first)) all[kv.first].add(kv.second);
+      else all[kv.first] = kv.second;
+    }
+    if(sl.owns_lock()) sl.unlock();
+    std::lock_guard<std::mutex> g(mu_);
+    r->far = own;
+  }
+  return all;
 }
 
 std::vector<std::string> CoreHost::underlyings() const {
   std::set<std::string> u;
+  // What a core holds stays polled when its name leaves the core's list: its exits need the quotes
+  for(const PositionView &p : held_positions()) {
+    if(p.qty == 0 || p.instrument.size() < 3) continue;
+    if(p.instrument.rfind("O:", 0) != 0) {
+      if(p.instrument.rfind("S:", 0) == 0) u.insert(p.instrument.substr(2));
+      continue;
+    }
+    if(auto occ = parse_occ(p.instrument.substr(2))) u.insert(default_contract(*occ).underlying);
+  }
   std::lock_guard<std::mutex> g(mu_);
   for(const auto &kv : running_)
     for(const std::string &s : kv.second->trader->underlyings()) u.insert(s);
   return std::vector<std::string>(u.begin(), u.end());
 }
-
-namespace {
-// A session's lock when it is free within ~50 ms: a session holds it for microseconds per market record, but for the
-// whole of a model run (seconds to minutes), which the host's main loop must not wait out
-bool lock_soon(std::unique_lock<std::mutex> &l) {
-  for(int i = 0; i < 50; i++) {
-    if(l.try_lock()) return true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  return false;
-}
-}  // namespace
 
 std::vector<PositionView> CoreHost::held_positions() const {
   std::lock_guard<std::mutex> scan(scan_mu_);   // no core is stopped and freed while it is read below
@@ -438,12 +681,13 @@ std::vector<PositionView> CoreHost::held_positions() const {
   return out;
 }
 
-std::map<std::string, std::pair<double, double>> CoreHost::held_strikes() const {
+std::map<std::string, std::pair<double, double>> CoreHost::held_strikes(int max_days) const {
   std::map<std::string, std::pair<double, double>> out;
   for(const PositionView &p : held_positions()) {
     if(p.qty == 0 || p.instrument.rfind("O:", 0) != 0) continue;
     auto occ = parse_occ(p.instrument.substr(2));
     if(!occ) continue;
+    if(days_from_civil(occ->expiry) - days_from_civil(utc_to_eastern_date(clock_())) > max_days) continue;
     std::string und = default_contract(*occ).underlying;
     double k = occ->strike_milli / 1000.0;
     auto it = out.find(und);
@@ -502,7 +746,7 @@ void CoreHost::stop_all() {
   }
   for(auto &r : stopping) {
     stop(*r);
-    log({r->name, "stopped", "host stopping"});
+    log({r->name, "stopped", "host stopping", J()});
   }
   if(!stopping.empty()) write_status("stopped");
 }
@@ -515,7 +759,7 @@ void CoreHost::write_status(const std::string &state) {
          {"cores", J::array()}};
   {
     std::lock_guard<std::mutex> g(mu_);
-    for(const auto &kv : running_) s["cores"].push_back({{"name", kv.first}, {"started", eastern_iso(kv.second->started).substr(0, 19)}});
+    for(const auto &kv : running_) s["cores"].push_back({{"name", kv.first}, {"started", eastern_iso(kv.second->started).substr(0, 19)}, {"draining", kv.second->draining}});
   }
   for(const auto &kv : refused_) s["refused"][kv.first] = kv.second;
   write_atomic(fs::path(root_) / "host.json", s.dump(2) + "\n", nullptr);

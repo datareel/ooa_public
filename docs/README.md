@@ -30,10 +30,11 @@ are ooa_prod's (here under [../ooa_prod](../ooa_prod/README_ooa_prod.md)).
 | [cli.md](cli.md) | every `ooa` command and option, with real output |
 | [guides/windows.md](guides/windows.md) | the launcher and each window (Manual Trader, Portfolio, Vol Surface, AI Traders) and the web page |
 | [guides/manual_trading.md](guides/manual_trading.md) | single options, spreads and combos, preview, modify / cancel, closing |
+| [core_settings.md](core_settings.md) | the 12/14/2026 loss fix settings of a core: what each does, its legacy value, how to revert |
 | [website.md](website.md) | the production core posts its trades and results to https://ocacore.com/options/ |
 | [manager.md](manager.md) | the process manager: runs the cores host on market days (cron ensure, DRCM gate) |
-| [shared_options_feed.md](shared_options_feed.md) | the one live options fetcher: OOA writes every poll for OSA to read; unusual activity |
-| [cores.md](cores.md) | model cores: several AI trader cores at once in one host, added / removed / edited / promoted with no restarts |
+| [shared_options_feed.md](shared_options_feed.md) | the one live options fetcher: OOA writes every poll and the unusual options activity OSA reads; request files |
+| [cores.md](cores.md) | model cores: several cores (AI or fixed rules) in one host, added / removed / edited / promoted with no restarts |
 | [ai_traders.md](ai_traders.md) | the AI options traders: runs, backends, the traders config, the risk gate, decision records, scoreboard, kill switch, cost cap, enabling the Claude trader |
 | [keys.md](keys.md) | OOA's encrypted key store: EPDB by default, password / key file / RSA / smart card / command / KMS or vault unlock; no plain text or live keys |
 | [operations.md](operations.md) | the scripts, live mode with Alpaca, restart recovery, data and log locations, troubleshooting |

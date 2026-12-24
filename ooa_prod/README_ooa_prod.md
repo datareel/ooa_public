@@ -1,6 +1,6 @@
 # ooa_public/ooa_prod: the PROD staging copy
 
-An offline source copy of ooa_prod (the C++17 production version of OOA on DataReel 7.5), kept in ooa_public as the
+An offline source copy of ooa_prod (the C++17 production version of OOA on DataReel 7.5.2), kept in ooa_public as the
 code repo for backups and staging. Nothing runs from it: the live programs run from the ooa_prod checkout.
 
 | | |

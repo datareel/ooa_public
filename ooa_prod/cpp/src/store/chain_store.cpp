@@ -33,6 +33,8 @@ NOT FINANCIAL ADVICE: for data analysis only; see NOTICE.
 
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <unordered_map>
 
 #include "gxbtree.h"
 #include "gxdbase.h"
@@ -334,6 +336,73 @@ std::int64_t import_source(MarketDataSource &src, ChainStore &store, std::string
     return -1;
   }
   return n;
+}
+
+namespace {
+// quotes.gxd as gxDatabase writes it (DataReel 7.5, 64-bit): the file header, then per record a 32-byte block header
+// (check word, block size, status, checksum) and the record. Records are never removed or changed in size.
+constexpr std::size_t kFileHeader = 104, kBlockHeader = 32, kBlock = kBlockHeader + sizeof(StoredRecord);
+constexpr std::uint64_t kCheckWord = 0xfefe;
+constexpr char kLive = 'N';
+static_assert(kBlock == 152, "the stored record changed: scan_quotes must follow");
+
+std::int64_t scan_stored(const std::string &path, const std::function<bool(const StoredRecord &)> &each, std::string *error) {
+  auto fail = [&](const std::string &why) {
+    if(error) *error = path + ": " + why;
+    return std::int64_t(-1);
+  };
+  std::ifstream in(path, std::ios::binary);
+  char head[kFileHeader];
+  if(!in || !in.read(head, sizeof(head))) return fail("cannot be read");
+  if(std::memcmp(head + 32, "GXDBASE64E", 10) != 0) return fail("not a DataReel 64-bit database file");
+  std::int64_t n = 0;
+  char b[kBlock];
+  while(in.read(b, sizeof(b))) {
+    std::uint64_t word, size;
+    std::memcpy(&word, b, 8);
+    std::memcpy(&size, b + 8, 8);
+    if(word != kCheckWord || size != kBlock || b[16] != kLive) return fail("record " + std::to_string(n) + " is damaged");
+    StoredRecord s;
+    std::memcpy(&s, b + kBlockHeader, sizeof(s));
+    n++;
+    if(!each(s)) return fail("stopped at record " + std::to_string(n));
+  }
+  return n;
+}
+}  // namespace
+
+std::int64_t scan_quotes(const std::string &path, const std::function<bool(const MarketRecord &)> &each, std::string *error) {
+  return scan_stored(path, [&](const StoredRecord &s) { return each(from_stored(s)); }, error);
+}
+
+std::int64_t rebuild_store(const std::vector<std::string> &quotes, const std::string &dir, std::string *error) {
+  if(fs::exists(fs::path(dir) / "quotes.gxd")) {
+    if(error) *error = dir + " holds a store already";
+    return -1;
+  }
+  ChainStore store;
+  if(!store.open(dir, true, error)) return -1;
+  // What the store holds, per record without its insertion number, counted only when there is a second file
+  std::unordered_map<std::string, int> have;
+  auto identity = [](StoredRecord s) {
+    s.seq = 0;
+    return std::string(reinterpret_cast<const char *>(&s), sizeof(s));
+  };
+  for(std::size_t f = 0; f < quotes.size(); f++) {
+    std::unordered_map<std::string, int> seen;
+    std::int64_t n = scan_stored(quotes[f], [&](const StoredRecord &s) {
+      if(quotes.size() > 1) {
+        const std::string id = identity(s);
+        const int k = ++seen[id];
+        int &h = have[id];
+        if(k <= h) return true;
+        h = k;
+      }
+      return store.put(from_stored(s));
+    }, error);
+    if(n < 0) return -1;
+  }
+  return store.count();
 }
 
 DbReplaySource::DbReplaySource(ChainStore &store, Timestamp from, Timestamp to) {

@@ -37,12 +37,18 @@ NOT FINANCIAL ADVICE: for data analysis only; see NOTICE.
 //   root/NAME/...             the core's own records (journal.jsonl, decisions.jsonl, costs.jsonl, runs.log,
 //                             playbook.md, lessons.jsonl, context/, KILL): its own virtual account
 //   root/_removed/NAME-<time> removed cores (moved after they stopped, never deleted)
+//   root/NAME/core.applied.json  the settings the host last ran the core with (an edit made while no host ran is
+//                             recorded against it)
 //   root/host.json, host.log  the running host's state and its log of starts / stops / reloads
+//   root/changes.jsonl        every change with its time, the core and each setting before and after
 //
 // The host (CoreHost) feeds one market data stream to every running core (each in its own Session on its own
-// thread) and rescans the root: a new enabled core starts, a removed or disabled one stops (its session writes its
-// final snapshot), an edited core.json is applied to the running trader in place (AiTrader::update_config: no
-// restart, open entries stay managed). A core that starts with records from an earlier run gets its books back from
+// thread) and rescans the root: a new enabled core starts, a removed or disabled one stops once it holds nothing
+// (until then it drains: no new entries, waiting entry orders cancelled, open entries managed to their exit; also
+// after a restart), an edited core.json is applied to the running trader in place (AiTrader::update_config: no
+// restart, open entries stay managed). An edit is checked first (core_manifest.h): one that is wrong, or that loosens
+// a risk limit without stating it, is refused and the core runs on with its settings. Every change is in host.log and,
+// with each setting before and after, in changes.jsonl. A core that starts with records from an earlier run gets its books back from
 // its journal (recovery.h); entries opened before that are shown to its model as positions but their take profit /
 // stop loss is not resumed. A core whose journal does not recover is not started (the reason is in host.log).
 // ----------------------------------------------------------- //
@@ -59,6 +65,7 @@ NOT FINANCIAL ADVICE: for data analysis only; see NOTICE.
 #include <vector>
 
 #include "ai_trader.h"
+#include "alpaca.h"
 #include "nlohmann/json.hpp"
 #include "trader_runner.h"
 #include "venue.h"
@@ -91,8 +98,13 @@ bool core_add(const std::string &root, const std::string &name, nlohmann::json m
 bool core_set_enabled(const std::string &root, const std::string &name, bool enabled, std::string *error = nullptr);
 // remove: marks the core ("removed": true in core.json; the production core cannot be removed: promote another
 // first). A running host stops it and then moves its folder; with no host running, core_move_removed moves it now.
+// Set settings of a core by their dotted names ({"limits.max_open_contracts", "20"}); the whole result is checked first
+// and nothing is written when it is wrong. allow_looser: a person said yes to a looser risk limit. done: what changed.
+bool core_set(const std::string &root, const std::string &name, const std::vector<std::pair<std::string, std::string>> &settings,
+              bool allow_looser, nlohmann::json *done = nullptr, std::string *error = nullptr);
 bool core_remove(const std::string &root, const std::string &name, std::string *error = nullptr);
-// Move a removed core's folder to root/_removed/NAME-YYYYMMDD-HHMMSS (never while a host runs it)
+// Move a removed core's folder to root/_removed/NAME-YYYYMMDD-HHMMSS (never while a host runs it, nor while its
+// journal holds positions or working orders: the next host drains it first)
 bool core_move_removed(const std::string &root, const std::string &name, std::string *moved_to = nullptr,
                        std::string *error = nullptr);
 bool core_promote(const std::string &root, const std::string &name, std::string *error = nullptr);
@@ -108,18 +120,28 @@ public:
   ~CoreHost();
 
   struct Change {
-    std::string core, action, detail;   // action: started | stopped | updated | refused | removed
+    std::string core, action, detail;   // action: started | stopped | updated | refused | removed | draining | resumed
+    nlohmann::json settings;            // updated: [{key, before, after}] (manifest_diff)
   };
   // Compare the root with the running cores and start / stop / update them (thread safe); the changes are also
   // written to host.log, and host.json is rewritten
   std::vector<Change> rescan();
+  // New shared settings (fees, quote ages, the prompt) for every core, those that start later too. Each running core
+  // takes them between two decisions: one busy in a model run at the next rescan after it (thread safe)
+  void set_shared(const SessionConfig &base, const std::string &prompt);
+  // Write a change of the host itself (its settings, a key) to host.log and changes.jsonl
+  void log(const Change &c);
   // One market record to every running core (the feeder thread)
   void feed(const MarketRecord &r);
   // The underlyings the running cores trade (the poller's list)
   std::vector<std::string> underlyings() const;
   std::vector<std::string> running() const;
-  // The strikes the running cores hold, by underlying: {lowest, highest} (the poller keeps them in its window)
-  std::map<std::string, std::pair<double, double>> held_strikes() const;
+  // The strikes the running cores hold, by underlying: {lowest, highest} (the poller keeps them in its window). Only
+  // contracts the common poll asks for: a far one (beyond max_days) would widen everybody's window
+  std::map<std::string, std::pair<double, double>> held_strikes(int max_days = 100000) const;
+  // The cores' far chains (core.json "far_chain", and every contract held beyond the common poll's max_days), by
+  // underlying, for the poller; feed() gives each core the far quotes of its own names only
+  std::map<std::string, FarRange> far_ranges(int common_max_days);
   // The contracts the running cores hold (compact OCC; the quote recorder keeps them every minute)
   std::set<std::string> held_contracts() const;
   // A snapshot line in every running core's journal (the books between closes: the website's account,
@@ -148,12 +170,23 @@ private:
     std::vector<PositionView> positions;
     bool have_positions = false;
     bool snapshot_due = false;
+    std::string refused_text;            // the last edit that was refused (logged once until the file changes)
+    bool draining = false;
+    std::map<std::string, FarRange> far;   // its far chain by underlying (under mu_; the feeder reads it)
+    int shared = 0;                      // the version of the shared settings it has
   };
+  bool give_shared(Running &r);          // false: busy, asked again at the next rescan
+  int shared_ = 0;
+  // Nothing held and no order working: false too when the core is busy in a model run (asked again at the next rescan)
+  static bool flat(Running &r);
+  // A core that is not running and not wanted: does its journal still hold something (read again when it changes)
+  bool holds_something(const CoreInfo &c);
+  // "" when the edit was applied (or its broker change restarted the core), else why it was refused
+  std::string apply_edit(Running &r, const CoreInfo &c, std::vector<Change> &changes);
   // Every running core's positions without blocking on a core busy in a model run (its last read is used)
   std::vector<PositionView> held_positions() const;
   bool start(const CoreInfo &c, std::string &why);
   static void stop(Running &r);
-  void log(const Change &c);
 
   std::string root_;
   SessionConfig base_;
@@ -162,6 +195,7 @@ private:
   mutable std::mutex mu_;        // running_
   mutable std::mutex scan_mu_;   // one rescan at a time; held while a Running is used outside mu_
   std::map<std::string, std::unique_ptr<Running>> running_;
+  std::map<std::string, std::pair<std::string, bool>> held_;   // core -> its journal's size and time, holds something
   std::map<std::string, std::string> refused_;   // core -> why (logged once until it changes)
 };
 

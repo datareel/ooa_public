@@ -40,6 +40,7 @@ TEST(rules_stub_plan) {
   CHECK(p["exits"].empty());
   CHECK(p.value("reason", "").find("not in the public source") != std::string::npos);
   CHECK_EQ(rules_params("any", {{"entry_pct", 2}})["entry_pct"].get<int>(), 2);
+  CHECK(rules_params_error("any", J::object()).empty());
 }
 
 int main() { return ooa_test::run_all(); }

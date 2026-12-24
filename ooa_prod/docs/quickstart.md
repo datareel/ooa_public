@@ -50,8 +50,8 @@ Submit (ooa_public `docs/guides/manual_trading.md`).
 
     automate/ooa_ai_traders.sh demo
 
-It runs the example traders (`automate/ooa_traders.example.json`: three stub models, no AI cost; the Claude trader
-is off) over the demo quotes, each in its own virtual account under `$OOA_DATA/traders/`, and prints the
+It runs the example traders (`automate/ooa_traders.example.json`: three stub models, no AI cost; the AI and
+fixed-rules presets in it are off) over the demo quotes, each in its own virtual account under `$OOA_DATA/traders/`, and prints the
 scoreboard:
 
     trader                   equity        pnl     win%    w/l   drawdown  fill cost   ai cost        net  runs refused  status

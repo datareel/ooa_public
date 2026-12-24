@@ -62,6 +62,9 @@ struct QuoteUpdate {
   Price last = 0;
   std::int64_t volume = -1;
   std::int64_t open_interest = -1;
+  // When the exchange made this quote (12/22/2026; the poll or record time when the source has no quote time;
+  // 0: unknown, never judged stale). SessionConfig::max_quote_age_sec compares it with the session's clock.
+  Timestamp ts = 0;
 };
 
 enum class Side { Buy, Sell };
@@ -104,6 +107,12 @@ struct UnderlyingQuote {
   std::string symbol;
   Price price = 0;
   Price bid = 0, ask = 0;   // the stock's quote when the source has one (0: last price only)
+  Timestamp ts = 0;         // when this price was made (0: unknown), as QuoteUpdate::ts
+  // Where this record stands in a live poll (12/22/2026). None: a source without polls (a replay, a CSV), traders act
+  // on every price. More: the poll's other records (its option quotes) are still to come, traders wait. Complete: the
+  // poll's last record, every quote of it is in: traders decide now.
+  enum class Poll : char { None = 0, More, Complete };
+  Poll poll = Poll::None;
 };
 
 // The order of the variant's types is EventType's order

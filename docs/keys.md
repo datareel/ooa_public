@@ -35,6 +35,14 @@ APCA_API_SECRET_KEY  set (the keys database: alpaca password)
 ANTHROPIC_API_KEY  missing: no key: ANTHROPIC_API_KEY is not set (keys come only from the environment or OOA's encrypted keys database: no anthropic password there; ooa keys set anthropic)
 ```
 
+## A new key while the cores host runs
+
+After a key was replaced in the store, `ooa cores reload-keys` (`python3 -m ooa.agents.cores_cli reload-keys`) has the
+running host read it again, test it with one read only request and use it from the next poll or model run
+([cores.md](cores.md#host-settings-without-a-restart)). A key that fails its test is not used and the old one stays.
+`OOA_KEYS_REFRESH` names a program that hands the keys over instead of the store. A key is never written to a file, a
+log or a command line.
+
 ## What you need
 
 `ooa keys` opens the database through EPDB's `epdb_auth_tool`, which OOA does not include. Install the EPDB package

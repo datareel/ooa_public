@@ -40,7 +40,7 @@ class RegistryTest(unittest.TestCase):
             self.assertEqual(production_core(root), 'a')          # the first core is production
             self.assertEqual(core_add(root, 'b', dict(STUB)), '')
             self.assertEqual(core_add(root, 'b', dict(STUB)), 'core b already exists')
-            self.assertEqual(core_add(root, 'c', {'model': {}}), 'a core needs underlyings')
+            self.assertEqual(core_add(root, 'c', {'model': {}}), 'core.json has no underlyings')
             self.assertEqual(core_set_enabled(root, 'b', False), '')
             self.assertFalse([c for c in list_cores(root) if c.name == 'b'][0].enabled)
             self.assertIn('production core', core_remove(root, 'a'))
@@ -128,8 +128,52 @@ class RegistryTest(unittest.TestCase):
             self.assertEqual(x['public_names'], 1)
             for w in ('jdoe', 'jane', 'doe', 'example.com', '555-0100'):
                 self.assertNotIn(w, t)
-            self.assertIn('trend entries', t)
-            self.assertIn('trend turn', t)
+            self.assertNotIn('trend entries', t)   # its rules are private too (12/24/2026)
+            self.assertNotIn('trend turn', t)
+
+    def test_site_export_keeps_a_rules_cores_reasons_private(self):
+        """No description of its own and no trade, run or exit reason of a rules core in the export, while its results
+        stay whole; an AI core's reasons are still published (12/24/2026)."""
+        with tempfile.TemporaryDirectory() as d:
+            root = os.path.join(d, 'cores')
+            self.assertEqual(core_add(root, 'a_rules', {
+                'model': {'backend': 'rules', 'style': 'x'}, 'underlyings': ['XYZ'], 'windows': ['09:30-16:00'], 'every_min': 5,
+                'public_name': 'tshark', 'description': 'SECRET-A own text', 'public_description': 'SECRET-B own rule'}), '')
+            self.assertEqual(core_add(root, 'an_ai', {
+                'model': {'backend': 'command', 'model': 'm'}, 'underlyings': ['XYZ'], 'windows': ['09:30-16:00'], 'every_min': 20,
+                'public_ai': True}), '')
+
+            def fill(hour, id, intent, price, decision, **kw):
+                return dict({'time': '2026-12-07T%d:00:00' % hour, 'event': 'fill', 'order_id': id, 'symbol': 'XYZ261218C00100000',
+                             'intent': intent, 'qty': 1, 'price': price, 'fee': 0.65, 'decision': decision}, **kw)
+            rows = [fill(10, 1, 'BTO', 2.5, {'run': 1, 'method': 'calls', 'reason': 'SECRET-C stop tier'}),
+                    fill(11, 2, 'STC', 3.0, {'entry_order': 1, 'exit': 'plan exit: SECRET-D trend turned'}, realized=50),
+                    fill(12, 3, 'BTO', 2.5, {'reason': 'SECRET-C alone'}),
+                    fill(13, 4, 'STC', 2.0, {'entry_order': 3, 'exit': 'stop loss'}, realized=-50)]
+            for c in ('a_rules', 'an_ai'):
+                with open(os.path.join(root, c, 'journal.jsonl'), 'w') as f:
+                    f.write(''.join(json.dumps(r) + '\n' for r in rows))
+                with open(os.path.join(root, c, 'decisions.jsonl'), 'w') as f:
+                    f.write(json.dumps({'run': 1, 'time': '2026-12-07T10:00:00', 'ok': True, 'plan_reason': 'SECRET-E calls wait',
+                                        'entries': [{'status': 'placed'}]}) + '\n')
+            self.assertEqual(core_promote(root, 'a_rules'), '')
+            x = site_export(root)
+            t = json.dumps(x)
+            for w in ('SECRET', '"reason"', 'plan_reason'):
+                self.assertNotIn(w, t)
+            self.assertEqual(x['production']['name'], 'tshark')
+            self.assertEqual(x['production']['description'], 'Fixed rules options trader: no AI, the same rules every run')
+            self.assertEqual(len(x['trades']), 4)                       # newest first
+            self.assertEqual(x['trades'][3]['decision']['method'], 'calls')
+            self.assertNotIn('decision', x['trades'][1])                # nothing public is left of it
+            self.assertEqual(x['runs'][0]['entries'], 1)
+            rt = x['validation']['round_trips']
+            self.assertEqual([r['closed_reasons'] for r in rt], [['plan exit'], ['stop loss']])
+            self.assertEqual((rt[0]['method'], rt[0]['net']), ('calls', 48.7))
+            ai = json.dumps(site_export_ai(root))                       # the AI trader's reasons stay public
+            for w in ('SECRET-C', 'SECRET-D', 'SECRET-E'):
+                self.assertIn(w, ai)
+            self.assertNotIn('SECRET-A', ai)
 
     def test_site_export_ai_trader_beside_production(self):
         """One public AI trader beside the rules production core, as "AI Trader" (owner 12/08/2026)."""

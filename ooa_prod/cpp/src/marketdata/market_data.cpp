@@ -50,10 +50,13 @@ QuoteUpdate MarketRecord::quote() const {
   q.last = last;
   q.volume = volume;
   q.open_interest = open_interest;
+  q.ts = quote_ts > 0 ? quote_ts : ts;
   return q;
 }
 
-UnderlyingQuote MarketRecord::underlying_quote() const { return UnderlyingQuote{underlying, last, bid, ask}; }
+UnderlyingQuote MarketRecord::underlying_quote() const {
+  return UnderlyingQuote{underlying, last, bid, ask, quote_ts > 0 ? quote_ts : ts, poll};
+}
 
 const char *csv_header() { return "time,kind,symbol,bid,ask,last,bid_size,ask_size,volume,open_interest"; }
 

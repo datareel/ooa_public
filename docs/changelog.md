@@ -4,6 +4,24 @@ OOA was built in phases on 11/27/2026, each on its own branch stacked on the one
 private git server, each passing its gate (no compiler warnings, every test suite green) before the next started. Master was
 fast-forwarded to phase 5 (9fc4ad1) and then to phase 7 (6c23938). The branches are kept.
 
+## 2026.001-beta2 (12/24/2026)
+
+The version is in `version.txt`. New on 12/24/2026 (commit 9f2267a):
+
+- **The option quote database is replicated on the backup node:** today's records every minute, the closed days once a
+  night with their fingerprints compared; the node that takes over builds the day from them, and `pull` brings home
+  what it recorded. Off until `backup_host` is set in `ooa_manager.json` ([manager.md](manager.md)).
+- **The price time of OSA's bars:** the bars' real length is used (5 minutes, not 1), so a stock price is no longer
+  stamped up to 4 minutes too old; gaps and stray bars do not change the length ([cores.md](cores.md)).
+- **The website export** no longer holds a rules core's own description, its reasons or its plan texts
+  ([website.md](website.md)).
+- **A news item counts once:** items that OSA's news feed repeats after a switch are dropped, and an AI core's context
+  counts each item once.
+
+It also has everything merged after 2026.001-beta1 (12/11/2026, fe366ef); the rows below describe the larger parts.
+
+## Branches
+
 | Phase | Branch | Commit | What it added | Test suites |
 |---|---|---|---|---|
 | 0 | phase0-skeleton | 6cabd9e | the C++17 skeleton on DataReel 7.5: OCC ids, contracts, SimClock, the event queue | 3 |
@@ -15,14 +33,68 @@ fast-forwarded to phase 5 (9fc4ad1) and then to phase 7 (6c23938). The branches 
 | 6 | phase6-manual-trader | b6c8a7f | the C++ windows in osa_prod's style: launcher, Manual Trader, Portfolio, Vol Surface; preview / replace endpoints | 16 |
 | 7 | phase7-ai-traders | 9f60a75 | the AI options traders: backends, risk gate, decision records, scoreboard, AI Traders window | 17 |
 | 7 | phase7-ai-traders | 6c23938 | `automate/ooa_desktop_files.sh` (GNOME entries) | 17 |
-| docs | docs-set | (this branch) | this documentation set | 17 |
-| cores | model-cores-20261202 | (this branch) | model cores: a registry (production / candidates), one host running several cores, hot add / remove / enable / disable / edit / promote ([cores.md](cores.md)) | 17 |
-| docs split | docs-split-20261202 | (that branch) | the OSA docs split: ooa_prod `docs/` keeps the build / run / maintain essentials, the full set (this folder) lives in ooa_public ([DEVELOPMENT_MODEL.md](DEVELOPMENT_MODEL.md)) | 17 |
-| icons | ooa-site-style-icons-20261208 | (this branch) | every OOA logo from the ocacore.com site style icons: docs/images/ooa_icon, the C++ window icons, the GNOME entries, the web monitor favicon, the Tk window icons (`tk_root`) | 17 |
+| docs | docs-set | 9809ead | this documentation set | 17 |
+| cores | model-cores-20261202 | ee92503 | model cores: a registry (production / candidates), one host running several cores, hot add / remove / enable / disable / edit / promote ([cores.md](cores.md)) | 17 |
+| docs split | docs-split-20261202 | 62b05da | the OSA docs split: ooa_prod `docs/` keeps the build / run / maintain essentials, the full set (this folder) lives in ooa_public ([DEVELOPMENT_MODEL.md](DEVELOPMENT_MODEL.md)) | 17 |
+| icons | ooa-site-style-icons-20261208 | c765ea9 | every OOA logo from the ocacore.com site style icons: docs/images/ooa_icon, the C++ window icons, the GNOME entries, the web monitor favicon, the Tk window icons (`tk_root`) | 17 |
+| loss fixes | ooa-loss-fixes-20261214 | 7d882ab | the 12/14/2026 trade retrace fixes as core.json settings, each off at its legacy value: `last_entry`, `flat_by`, `tp_sl_basis`, `exit_style` mid_walk, `combo_width_cap` (fill simulator), `credit_stop_max_ratio`, `prompt_notes`; rules `daily_trend`, `require_60m` ([core_settings.md](core_settings.md)) | 23 |
+| simulator findings | sim-findings-20261222 | e41c2b8 | fixes for what the offline simulator found (12/22/2026): Alpaca's quote time is kept; no fill, entry, take profit or stop on a quote older than `--max-quote-age-sec` 60 (live; replays off); a core decides on the complete poll; no same-day expiry entry after the expiry close time; the exit of a partly filled entry sells what was filled and cancels the rest; an entry still unfilled at its expiry close or `flat_by` time is cancelled; the host log says when a name's option quotes go stale and come back ([cores.md](cores.md)) | 23 |
+| cores without a restart | hot-reload-20261223 | 45b18f7 | a removed or disabled core drains (no new entries, what it holds is managed to its exit) before it stops; core.json edits are checked first and refused whole when wrong; looser limits only in writing; `changes.jsonl`; `ooa cores set` and `check`; the host's own settings (`host_settings.json`, `host-set`) and keys (`reload-keys`) change while it runs; the site publisher and the manager keep their last good settings ([cores.md](cores.md)) | 23 |
+| premium budget, far chain | premium-budget-20261223 | 81d5d05 | a premium budget in the risk gate (`max_period_premium`, `premium_period_months`, `max_open_premium`, `long_options_only`), kept across restarts; `far_chain`: a core's own request for options beyond the common poll | 23 |
+| recovery fix | recovery-fix-20261223 | 81d5d05 | a host killed between a fill and the next snapshot: recovery compares the books with the last snapshot at the snapshot's place in the journal and replays the later fills on top (before, the core refused to start); a new core killed before its first snapshot starts from its fills | 23 |
+| far quotes every poll | far-every-poll-20261223 | c0fc316 | a core's far chain is asked after every common poll (before: every second one, so its quotes were about 50 s old at a decision), on its own thread, so a slow answer never holds up the common poll | 23 |
+| options database replication | options-db-replication-20261224 | 0194c55 | the option quote database on the backup node: today's records every minute, the closed days once a day, `adopt` at a takeover, `pull` at a failback (`automate/ooa_db_backup.sh`, `ooa db count` and `rebuild`, the manager's `backup_*` settings; [manager.md](manager.md)) | 25 |
+| price time of OSA's bars | price-age-private-export-20261224 | 9f2267a | OSA V2 writes 5 minute bars and the poller took each for a 1 minute bar, so a stock price was stamped up to 4 minutes too old: the interval now comes from the file (one for all symbols, so gaps and stray bars do not change it), a forming bar is never stamped later than it was seen ([cores.md](cores.md)) | |
+| private rules in the website export | price-age-private-export-20261224 | 9f2267a | `ooa_site.json` no longer holds a rules core's own description, its trade, run and plan exit reasons ([website.md](website.md)) | |
 
 The live smoke run (11/27, OPRA, after the early close): 4 polls of SPY and QQQ, no poll errors, 41,272 quote
 events; a virtual BTO of the SPY 11/30 729 call filled at the 3.90 ask and the STC at the 3.84 bid; recovery
 matched the journal.
+
+## Merges not in the table above
+
+The table lists the phases and the branches that wrote their own row. These were merged to master as well:
+
+| Date | Commit | What it added |
+|---|---|---|
+| 12/02/2026 | 1642c10 | OSA's news items read into `$OOA_DATA/news/osa` (`automate/ooa_osa_news.sh`) |
+| 12/03/2026 | 14adf0a | the website export, the process manager ([manager.md](manager.md)), AI policy cores, the validation data |
+| 12/03/2026 | 07b5a8d | the private admin export ([website.md](website.md)) |
+| 12/03/2026 | a04350c | open entries keep their management across a restart; expiry-day close |
+| 12/03/2026 | 1731b2a, fddc99f | AI cores choose their own underlyings, with OSA's screener and news in the context |
+| 12/03/2026 | 8340f4c, e1db634 | open interest from OSA's chain files; stock prices from OSA's bars |
+| 12/03/2026 | b7ff92a, 33e9772, 9ee9e67, b7c1675 | the shared options feed, the unusual options activity, near-the-money strikes only, the slower request cycle ([shared_options_feed.md](shared_options_feed.md)) |
+| 12/03/2026 | 380a5d0 | the live quote recorder |
+| 12/04/2026 | fb8b2cb, fe12056 | a snapshot of every core's books every 5 minutes; a faster poller and sessions |
+| 12/04/2026 | 762aebe | the standalone feeds, off ([standalone.md](../ooa_prod/docs/standalone.md)) |
+| 12/06/2026 | 6e9732d, 1f02c93, a0f84dc | the AI trader looks at more names, may trade shares, and reads OSA's price history and stock signals |
+| 12/09/2026 | 26ee252, 3b9c18a, 6605a26, 5a71612 | GPL v3 or later with the NOTICE terms; source code only; the scope of the license |
+| 12/11/2026 | 1d75182 | the review fixes |
+| 12/11/2026 | 1e4f686, fc964cd | the key store's drsecrets unlock; `test_keys` without EPDB |
+| 12/11/2026 | ed8557e | NYSE early closes: settlement at 1:00 PM, the expiry-day close at 12:30, no plan after the close, the manager's stop at 1:15 PM |
+| 12/14/2026 | 21a3e4c | take profit and stop judged only on real quotes; a close with no quote waits and is tried again |
+
+## 2026-12-24 (the Python twin at ooa_prod 9f2267a, branch prod-match-20261224)
+
+- The version is 2026.001-beta2 in both (`version.txt`), like ooa_prod; its `ooa_prod/` copy is ooa_prod 4920a49.
+- Every change of the 12/14 to 12/23/2026 rows above is in the Python version too, with tests (`python/tests/
+  test_production_updates.py`, `test_host_changes.py`) and new cases in the parity gates; also the NYSE early closes
+  (1:00 PM: the session, the expiry close, PM settlement, no new plans after the close) and OSA's price indicators in
+  the AI trader's context (`technicals`), which the twin did not have.
+- Two later fixes of ooa_prod (12/24/2026) are in both versions, in production since 6:26 PM ET that day: the
+  price time of OSA's 5 minute bars (each was taken for a 1 minute bar, so a price was stamped up to 4 minutes too old;
+  [cores.md](cores.md)), and a rules core's own
+  description and reasons are left out of the website export ([website.md](website.md)).
+- Every parity gate passes against ooa_prod and its public copy: 10,447 core, 9,600 order and 1,533 pricing cases, 400
+  sessions, 48 trader and 300 live scenarios, 166 checks of the cores host, 1,743 API requests, 0 differences; 132 Python
+  tests.
+- The Python version only writes OSA's watch list (`extra_symbols.txt`) when `OSA_DATA` is set by name. ooa_prod also
+  writes it in the default folder. The tests and the parity gates set every data folder to a scratch path.
+- Only in ooa_prod: the replication of the option quote database (`ooa db count` and `rebuild`, the manager's `backup_*`
+  settings, `ooa_db_backup.sh`). The part of that change about the news is in both: an item counts once.
+- A core with a `broker` block is refused by the Python version: it has no order code.
+- `ooa_prod_staging_sync.sh` takes a private cuts file (`--cuts`) for what stays out of the public copy, and
+  `public_release_check.sh` looks for its words.
 
 ## 2026-12-09 (public release prep, branch public-release-prep-20261209)
 

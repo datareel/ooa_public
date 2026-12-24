@@ -11,9 +11,13 @@ do when something is off.
 | `automate/ooa_engine.sh live TICKERS [PORT]` | live paper trading on Alpaca OPRA snapshots: loads the keys, appends to `$OOA_DATA/live/journal.jsonl` (resuming it), records `quotes_YYYYMMDD.csv`, margin account, API and web page |
 | `automate/ooa_launcher.sh [--list|--check]` | the app launcher |
 | `automate/ooa_ai_traders.sh demo|live|scoreboard|kill|resume` | the AI traders (ooa_public `docs/ai_traders.md`) |
+| `automate/ooa_cores.sh CMD` | the model cores and their live host ([cores.md](cores.md)) |
+| `automate/ooa_manager.sh ensure|start|stop|status|pause|resume|plan` | the process manager that runs the cores host on market days ([manager.md](manager.md)) |
+| `automate/ooa_site_publish.sh once|export|loop` | the website export and upload ([website.md](website.md)) |
+| `automate/ooa_db_backup.sh live|nightly|check|adopt|fetch|pull` | the option quote database on the backup node ([manager.md](manager.md#replication-of-the-option-quote-database)) |
 | `automate/ooa_desktop_files.sh [--install|--remove]` | GNOME menu entries (dry run without an option) |
 
-Each prints its usage when given an unknown command.
+Each prints its usage when given an unknown command. Every script: [../automate/README.md](../automate/README.md).
 
 ## Live mode
 
@@ -41,8 +45,10 @@ and `APCA_API_KEY_ID` is not already set, then runs (which reads the key store w
 The keys never appear in the journal, the recording, the logs or the screen; the live smoke run on 11/27 was checked
 for that.
 
-Market hours are not modeled: polls after the close return the last quotes, and orders fill against them. Early
-closes (the day after Thanksgiving closes at 1:00 PM) are treated as 4:00 PM.
+`ooa live` runs until it is stopped: polls after the close return the last quotes. An order does not fill on an option
+quote older than `--max-quote-age-sec` (60 s; 0 turns that off). The NYSE 1:00 PM closes in `cpp/src/core/calendar.cpp`
+(2026-11-27, 2026-12-24, 2027-11-26, 2028-11-24) are known: the day's close and PM settlement are at 1:00 PM. Market
+holidays are not known to a session; the process manager has them ([manager.md](manager.md)).
 
 ## Restart recovery
 
@@ -66,7 +72,13 @@ trades on books that disagree with the record. A torn last line from a crash is 
 | `$OOA_DATA/live/` | live mode: `journal.jsonl` (appended), `quotes_YYYYMMDD.csv` recordings |
 | `$OOA_DATA/traders/<name>/` | AI traders from `demo`: `journal.jsonl`, `decisions.jsonl`, `costs.jsonl`, `runs.log`, `playbook.md`, `lessons.jsonl`, `context/`, `KILL` |
 | `$OOA_DATA/traders_live/<name>/` | the same for `live` |
-| `~/.config/ooa/` | `ooa_prod_launcher.cfg` (+ `.offered`, `.window`, `.bak`), `traders.json`, `ooa.env` (settings only; never a key) |
+| `$OOA_DATA/cores/` | the model cores, their registry, host log and settings ([cores.md](cores.md#layout)) |
+| `$OOA_DATA/db/<day>/` | the cores host's recorded quotes, 90 days. Beside them: `db/.recorded/` (the days this node recorded itself) and, with a backup node, `db/.open/` (a day being received), `db/.incoming/`, `db/.replaced/` (days replaced, kept) |
+| `$OOA_DATA/feed/options/` | the shared options feed and the unusual options activity ([shared_options_feed.md](shared_options_feed.md)) |
+| `$OOA_DATA/news/osa/` | the news items read from OSA |
+| `$OOA_DATA/website/` | the website exports and `updates.log` |
+| `$OOA_DATA/etc/`, `var/`, `logs/` | the process manager's config, its state, the logs ([manager.md](manager.md#files)) |
+| `~/.config/ooa/` | `ooa_prod_launcher.cfg` (+ `.offered`, `.window`, `.bak`), `traders.json`, `ooa.env` (settings only; never a key), `keys/` (the encrypted key store) |
 | `~/.cache/ooa_prod_launcher/<app>.log` | the output of apps started from the launcher |
 | `~/.local/share/applications/ooa_*.desktop`, `~/.local/share/icons/hicolor/scalable/apps/ooa.svg`, `~/.local/share/icons/hicolor/<size>/apps/ooa.png` | GNOME entries, after `--install` |
 
@@ -92,7 +104,7 @@ trades on books that disagree with the record. A torn last line from a crash is 
 | Live: poll errors with HTTP 403 | the feed needs a subscription: try `--feed indicative` |
 | An order is rejected | the journal's `rejected` line and the Preview say why: no quote for a market order, zero bid, liquidity floor, position rules, buying power, a short leg in a cash account, the contract expired (ooa_public `docs/models.md`) |
 | A combo stays working | all or none: a leg has no quote or not enough displayed size, or the net is worse than the limit |
-| `ooa recover` exits 3 | the journal and its last snapshot disagree: read the mismatches; do not `--resume` until it is understood |
+| `ooa recover` exits 3 | the journal and its last snapshot disagree (fills after that snapshot are replayed on top and are no mismatch): read the mismatches; do not `--resume` until it is understood |
 | An AI trader never trades | read `decisions.jsonl`: "(no entries)" with the plan's reason, refused entries with the risk gate's reason, or a model failure; check its windows and every_min, its KILL file, the cost cap |
 | An AI trader is refused (`key_file` / live key) | keys come only from the environment or OOA's encrypted key store; remove `key_file` from its `core.json`; live trading keys are never accepted |
 | The windows did not build | CMake printed "OOA C++ windows skipped": set `-DOOA_WX_CONFIG=/path/to/wx-config` |

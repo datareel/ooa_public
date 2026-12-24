@@ -30,6 +30,7 @@ NOT FINANCIAL ADVICE: for data analysis only; see NOTICE.
 // python/ooa/parity/live_cases.py writes. Every HTTP call, record, error and counter is printed; the shared feed,
 // activity files and recorder stores are left in the case's folders for the gate to compare.
 //
+//   (from 12/24/2026 also: barfile SRC DST | bar FILE LINE | down 0|1 | far SYM RIGHT MIN_DAYS MAX_DAYS MIN_OTM MAX_OTM KEEP_LO KEEP_HI | farpoll NS)
 //   ooa_live_parity CASE FIXTURES
 //
 // CASE lines (tab separated): cfg KEY VALUE | under A,B | requested A,B | keep SYM LO HI | oi OCC N |
@@ -38,6 +39,7 @@ NOT FINANCIAL ADVICE: for data analysis only; see NOTICE.
 // ----------------------------------------------------------- //
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -79,19 +81,22 @@ std::string param(const std::string &url, const std::string &k) {
   return url.substr(p, e == std::string::npos ? std::string::npos : e - p);
 }
 void print_record(const MarketRecord &r) {
-  std::printf("  %s,%s,%lld\n", r.csv().c_str(), r.aggressor ? std::string(1, r.aggressor).c_str() : "", static_cast<long long>(r.last_size));
+  std::printf("  %s,%s,%lld,%lld,%d,%d\n", r.csv().c_str(), r.aggressor ? std::string(1, r.aggressor).c_str() : "", static_cast<long long>(r.last_size),
+              static_cast<long long>(r.quote_ts), static_cast<int>(r.poll), r.far ? 1 : 0);
 }
 }  // namespace
 
 int main(int argc, char **argv) {
   if(argc != 3) return 64;
   std::string fx = argv[2];
+  bool down = false;   // the option pages answer HTTP 500
   HttpGet get = [&](const std::string &url, const std::vector<std::pair<std::string, std::string>> &headers, std::string &body,
                     std::string &why) -> int {
     std::printf("GET %s (%zu headers)\n", url.c_str(), headers.size());
     std::string file;
     const std::string base = "https://data.alpaca.markets";
     std::string path = url.substr(base.size());
+    if(down && path.find("/options/") != std::string::npos) return 500;
     if(path.rfind("/v2/stocks/snapshots?symbols=", 0) == 0) file = "batch_" + path.substr(29);
     else if(path.rfind("/v2/stocks/", 0) == 0) file = "stock_" + path.substr(11, path.find("/snapshot") - 11);
     else if(path.rfind("/v1beta1/options/snapshots/", 0) == 0) {
@@ -131,6 +136,7 @@ int main(int argc, char **argv) {
     else if(k == "shared_dir") cfg.shared_dir = v;
     else if(k == "poll_seconds") cfg.poll_seconds = std::atoi(v.c_str());
     else if(k == "max_pages") cfg.max_pages = std::atoi(v.c_str());
+    else if(k == "stale_after_sec") cfg.stale_after_sec = std::atoi(v.c_str());
     else if(k == "bar_max_age_sec") cfg.bar_max_age_sec = std::atoi(v.c_str());
   }
   AlpacaLiveSource src(cfg, get, [&] { return clock_now; });
@@ -168,6 +174,30 @@ int main(int argc, char **argv) {
         activity.observe(r);
         if(recorder) recorder->observe(r);
       }
+      for(const std::string &n : src.take_notices()) std::printf("  notice: %s\n", n.c_str());
+    } else if(w[0] == "barfile" && w.size() >= 3) {   // a copy of the bar file for this side
+      std::filesystem::create_directories(std::filesystem::path(w[2]).parent_path());
+      std::filesystem::copy_file(w[1], w[2], std::filesystem::copy_options::overwrite_existing);
+    } else if(w[0] == "bar" && w.size() >= 3) {       // OSA writes on while the host polls
+      std::ofstream(w[1], std::ios::app) << w[2] << "\n";
+    } else if(w[0] == "down" && w.size() >= 2) {
+      down = w[1] == "1";
+    } else if(w[0] == "far" && w.size() >= 9) {
+      FarRange f;
+      f.right = w[2][0];
+      f.min_days = std::atoi(w[3].c_str());
+      f.max_days = std::atoi(w[4].c_str());
+      f.min_otm_pct = std::atof(w[5].c_str());
+      f.max_otm_pct = std::atof(w[6].c_str());
+      f.keep_lo = std::atof(w[7].c_str());
+      f.keep_hi = std::atof(w[8].c_str());
+      src.set_far({{w[1], f}});
+    } else if(w[0] == "farpoll" && w.size() >= 2) {
+      clock_now = std::atoll(w[1].c_str());
+      std::vector<MarketRecord> rows = src.far_once();
+      std::printf("far %zu records, calls %d, errors %d, last error: %s\n", rows.size(), src.far_calls(), src.errors(), src.last_error().c_str());
+      for(const MarketRecord &r : rows) print_record(r);
+      for(const std::string &n : src.take_notices()) std::printf("  notice: %s\n", n.c_str());
     } else if(w[0] == "activity" && w.size() >= 3) {
       std::printf("activity write %d\n", activity.write(w[1], std::atoll(w[2].c_str())) ? 1 : 0);
     } else if(w[0] == "record" && w.size() >= 2 && recorder) {

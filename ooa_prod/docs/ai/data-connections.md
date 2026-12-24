@@ -60,12 +60,13 @@ Then a live engine with the API and the windows:
 ## 4. OSA on the same node
 
 When Open Stock Analysis runs on the node, OOA reads its files instead of paying for a second feed: the stock price
-from OSA's live minute bars (`$OSA_DATA/market/feed/<day>/bars.jsonl`), open interest from OSA's daily chain files,
+from OSA's live bars (`$OSA_DATA/market/feed/<day>/bars.jsonl`), open interest from OSA's daily chain files,
 OSA's news and screener as ideas for the AI cores ([../cores.md](../cores.md)). `OSA_DATA` defaults to `~/osa_data`.
-OOA only reads OSA's files; it never writes them.
+OOA only reads OSA's files, but for one small list it keeps there: the cores' underlyings
+(`$OSA_DATA/market/inputs/extra_symbols.txt`), so OSA's feed and profiles cover them.
 
-OOA in turn writes every complete options poll to the shared options feed (`$OOA_DATA/feed/options/`) for OSA and
-other programs, which ask for more tickers with request files ([../shared_options_feed.md](../shared_options_feed.md)).
+OOA in turn writes every complete options poll to the shared options feed (`$OOA_DATA/feed/options/`) with the
+unusual options activity OSA reads; other programs can ask for more tickers with request files ([../shared_options_feed.md](../shared_options_feed.md)).
 
 ## 5. Standalone (no OSA on the node)
 

@@ -45,6 +45,9 @@ namespace ooa {
 // The rules' settings with every default filled in (what docs/personal_core.md lists)
 nlohmann::json rules_params(const std::string &style, const nlohmann::json &params);
 
+// "" when the filled in settings can work together, else why not (core_manifest.h checks a core.json with it)
+std::string rules_params_error(const std::string &style, const nlohmann::json &filled);
+
 // The plan of a fixed rules style for a context ("options_plan/1"; its "reason" says why each name was or was not
 // traded)
 nlohmann::json rules_plan(const nlohmann::json &context, const std::string &style, const nlohmann::json &params);

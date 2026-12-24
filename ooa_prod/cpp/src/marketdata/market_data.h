@@ -72,6 +72,12 @@ struct MarketRecord {
   // same snapshot: 'B' at or above the ask (a buyer lifted it), 'S' at or below the bid, 'M' between, 0 unknown
   std::int64_t last_size = -1;
   char aggressor = 0;
+  // Live sources only (not in the CSV or the day stores; 12/22/2026): when the exchange made the quote (0: not known,
+  // the record's time is used), and an underlying record's place in its poll (event_queue.h)
+  Timestamp quote_ts = 0;
+  UnderlyingQuote::Poll poll = UnderlyingQuote::Poll::None;
+  // A quote of a core's far chain (12/23/2026; alpaca.h FarRange): only for the cores that asked for it
+  bool far = false;
 
   QuoteUpdate quote() const;          // Option
   UnderlyingQuote underlying_quote() const;

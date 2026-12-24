@@ -74,6 +74,15 @@ bool save_key(const std::string &env_name, const std::string &value, std::string
 // The command line allows the password prompt (a person at a terminal); libraries and tests never prompt
 void allow_password_prompt(bool allow);
 
+// Give this process a new value for a key while it runs (the host's reload, after its test): secret() then returns it
+// in place of the environment's or the store's. An empty value takes it back. In memory only.
+void set_key(const std::string &env_name, const std::string &value);
+
+// Read a key again from its source, past what this process has read before: the refresh program in OOA_KEYS_REFRESH
+// (a node whose keys come from a secrets loader: automate/ooa_keys_refresh.sh NAME prints the value into a pipe), else
+// OOA's key store opened again, else the environment. The keys in use are not changed. "" + why (never a value).
+std::string read_again(const std::string &env_name, std::string *why = nullptr);
+
 // Forget the opened store and every value read (tests; a new unlock on the next secret())
 void reset_key_source();
 

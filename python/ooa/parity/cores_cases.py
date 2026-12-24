@@ -32,6 +32,7 @@ sys.path.insert(0, PY)
 from ooa.parity.traders_cases import fixtures, same_tree  # noqa: E402
 
 STAMP = re.compile(r'\d{8}-\d{6}')
+CHANGED = re.compile(rb'"time":"[^"]*"')
 PID = re.compile(r'\(pid \d+\)')
 
 
@@ -52,7 +53,8 @@ def tree_files(d, skip=('host.json', 'host.log', 'host.lock')):
             if f in skip:
                 continue
             p = os.path.join(root, f)
-            out[norm(os.path.relpath(p, d))] = open(p, 'rb').read()
+            b = open(p, 'rb').read()
+            out[norm(os.path.relpath(p, d))] = CHANGED.sub(b'"time":"T"', b) if f == 'changes.jsonl' else b
     return out
 
 
@@ -100,7 +102,36 @@ def main(argv):
              ['add', 'tf', '--file', os.path.join(d, 'traders_file.json')], ['add', 'br', '--file', os.path.join(d, 'broken.json')],
              ['add', 'sc', '--preset', 'p_scripted', '--underlyings', 'SYN,XYZ', '--disabled'] + P,
              ['list'], ['show', 'cond'], ['show', 'ghost'], ['disable', 'cond'], ['enable', 'sc'], ['enable', 'ghost'],
-             ['promote', 'cond'], ['remove', 'cond'], ['remove', 'p_dir'], ['promote', 'ghost'], ['list'], ['scoreboard'], ['bogus']]
+             ['promote', 'cond'], ['remove', 'cond'], ['remove', 'p_dir'], ['promote', 'ghost'], ['list'], ['scoreboard'], ['bogus'],
+             ['set', 'cond', 'every_min=five'], ['set', 'cond', 'every_min=45', 'flat_by=15:45', 'limits.max_open_contracts=20'],
+             ['set', 'cond', 'limits.max_open_contracts=80'], ['set', 'cond', 'limits.max_open_contracts=80', '--allow-looser'],
+             ['set', 'cond', 'limits.max_open_contracts=null', '--allow-looser'], ['set', 'cond', 'every_mins=5'], ['set', 'cond', 'every_min=45'],
+             ['set', 'cond', 'underlyings=["SYN","XYZ"]', 'last_entry=null', 'credit_stop_max_ratio=1.5'], ['set', 'cond', 'name=x'],
+             ['set', 'cond', 'a..b=1'], ['set', 'cond', 'nokey'], ['set', 'cond'], ['set', 'ghost', 'every_min=5'], ['show', 'cond'],
+             ['check'], ['check', 'cond'], ['check', '--file', manifest], ['check', '--file', os.path.join(d, 'broken.json')]]
+    # One wrong or odd setting at a time: the same verdict and words from both
+    ODD = {'every_min': [0, 2.5, 'x', 1441, True, None], 'flat_by': ['25:00', 9, '9:45'], 'last_entry': ['2pm'], 'enabled': ['yes'], 'underlyings': [
+        'SYN', [], ['syn'], [5], ['SYN', 'SYN']], 'windows': ['x', ['9-16'], ['15:00-10:00'], [], [5]], 'starting_cash': ['0', 'x', -5, 25000.5, '1e9'],
+        'account_type': ['both', 5], 'exit_style': ['slow'], 'tp_sl_basis': ['x'], 'model': [7, {'backend': 'magic'}, {'timeout': 5},
+        {'backend': 'command'}, {'backend': 'command', 'command': []}, {'backend': 'stub', 'style': 5}, {'backend': 'api', 'key_file': 'x'}, {}],
+        'prompt_notes': [[1], 'one', 5], 'limits': [5, {'max_open_contract': 5}, {'max_daily_loss': 'lots'}, {'max_open_contracts': -1},
+        {'max_period_premium': '-1'}, {'premium_period_months': 2}, {'long_options_only': 'x'}, {'max_margin_pct': 1000}],
+        'far_chain': [5, {}, {'right': 'x'}, {'min_days': 90, 'max_days': 30}, {'min_otm_pct': -1}, {'right': 'put', 'more': 1}],
+        'exit_walk_steps': [0, 99], 'exit_walk_sec': [0], 'credit_stop_max_ratio': [-1, 'x'], 'chain_expiries': [0, 1000], 'chain_strikes': [0, 'x'],
+        'max_days': [0, 5000], 'max_cost_usd_per_day': [-1, 'x'], 'broker': ['x', 5], 'typo': [1], 'removed': ['x'], 'technicals': [1],
+        'combo_width_cap': ['x'], 'ai_policy': ['x'], 'description': [5], 'public_name': [5], 'owner': ['x']}
+    base = json.load(open(manifest))
+    for k in sorted(ODD):
+        for v in ODD[k]:
+            f = os.path.join(d, 'odd_%d.json' % len(steps))
+            json.dump(dict(base, **{k: v}), open(f, 'w'))
+            steps.append(['check', '--file', f])
+    # The host's own settings (no host runs)
+    steps += [['host-show'], ['host-set', 'poll_seconds=20', 'feed=indicative'], ['host-show'], ['host-set', 'poll_seconds=0'],
+              ['host-set', 'no_such=1'], ['host-set', 'max_quote_age_sec=0'], ['host-set', 'max_quote_age_sec=90', '--allow-looser'],
+              ['host-set', 'strike_pct=1'], ['host-set', 'feed=sip'], ['host-set', 'fees=/no/such/file'], ['host-set', 'poll_seconds=null'],
+              ['host-set', 'max_quote_age_sec=null'], ['host-set', 'snapshot_sec=often'], ['host-set', 'db_min_free_gb=12.5', 'rescan_sec=2'],
+              ['host-set'], ['host-set', 'x'], ['host-show'], ['reload-keys']]
     root = os.path.join(d, 'reg', 'cores')
     outs = {}
     for side in ('cpp', 'py'):
@@ -130,6 +161,10 @@ def main(argv):
                 m['account_type'] = 'cash'
             if rnd.random() < .2:
                 m['windows'] = ['09:30-16:15']
+            if rnd.random() < .5:
+                m.update({'exit_style': 'mid_walk', 'tp_sl_basis': 'mid', 'combo_width_cap': True, 'flat_by': rnd.choice(['', '15:45'])})
+            if rnd.random() < .3:
+                m['limits']['max_period_premium'] = '2000'
             cores.append(('c%d' % j, m))
         exps = ['2026-12-11', '2026-12-18'] + (['2026-12-24'] if rnd.random() < .6 else [])
         spot = rnd.choice([50, 100, 250])
@@ -149,12 +184,16 @@ def main(argv):
             for name, m in cores:
                 os.makedirs(os.path.join(root, name))
                 json.dump(m, open(os.path.join(root, name, 'core.json'), 'w'), indent=2)
+                if name == 'c1':   # edited while no host ran: on record in changes.jsonl
+                    json.dump(dict(m, every_min=15, limits=dict(m['limits'], max_open_contracts=2)), open(os.path.join(root, name, 'core.applied.json'), 'w'))
             json.dump({'production': cores[0][0]}, open(os.path.join(root, 'registry.json'), 'w'))
             r1 = run(side, ooa, ['host', '--root', root] + data, env, d)
             p = os.path.join(root, cores[edit][0], 'core.json')
             m = json.load(open(p))
             m['every_min'] = 25
             m['description'] = 'edited'
+            if edit == 1:
+                m['enabled'] = False   # drains when its journal still holds something, else it does not start
             json.dump(m, open(p, 'w'), indent=2)
             r2 = run(side, ooa, ['host', '--root', root] + data2, env, d)
             res[side] = (r1, r2, tree_files(root))

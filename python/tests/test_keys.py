@@ -133,6 +133,41 @@ class KeySourceTest(unittest.TestCase):
             self.assertIn('locked', why)
 
 
+class ReadAgainTest(unittest.TestCase):
+    def test_a_key_read_again_while_running(self):
+        """12/23/2026: the key in use changes only through set_key."""
+        saved = {k: os.environ.get(k) for k in ('OOA_KEYS_DB', 'OOA_KEYS_REFRESH', 'OOA_TEST_AGAIN_API_KEY')}
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                os.environ.update(OOA_KEYS_DB=os.path.join(d, 'none.ehd'), OOA_TEST_AGAIN_API_KEY='fake-old')
+                key_source.reset_key_source()
+                prog = os.path.join(d, 'refresh.sh')
+                with open(prog, 'w') as f:
+                    f.write('#!/bin/sh\ncat "%s/$1" 2>/dev/null || exit 3\n' % d)
+                os.chmod(prog, 0o700)
+                os.environ['OOA_KEYS_REFRESH'] = prog
+                v, why = key_source.read_again('OOA_TEST_AGAIN_API_KEY')
+                self.assertEqual(v, '')
+                self.assertIn('exit 3', why)
+                with open(os.path.join(d, 'OOA_TEST_AGAIN_API_KEY'), 'w') as f:
+                    f.write('fake-new\n')
+                self.assertEqual(key_source.read_again('OOA_TEST_AGAIN_API_KEY'), ('fake-new', ''))
+                self.assertEqual(key_source.secret('OOA_TEST_AGAIN_API_KEY')[0], 'fake-old')
+                key_source.set_key('OOA_TEST_AGAIN_API_KEY', 'fake-new')
+                self.assertEqual(key_source.secret('OOA_TEST_AGAIN_API_KEY')[0], 'fake-new')
+                v, why = key_source.read_again('ALPACA_LIVE_SECRET')
+                self.assertEqual(v, '')
+                self.assertIn('live trading key', why)
+                del os.environ['OOA_KEYS_REFRESH']
+                self.assertEqual(key_source.read_again('OOA_TEST_AGAIN_API_KEY')[0], 'fake-old')
+            finally:
+                for k, v in saved.items():
+                    os.environ.pop(k, None)
+                    if v is not None:
+                        os.environ[k] = v
+                key_source.reset_key_source()
+
+
 class UnlockTest(unittest.TestCase):
     def test_settings(self):
         self.assertEqual(unlock.split_command('pass show "ooa keys" \'a b\' x;y'), ['pass', 'show', 'ooa keys', 'a b', 'x;y'])

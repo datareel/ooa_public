@@ -83,10 +83,11 @@ J pick(const J &src, std::initializer_list<const char *> keys) {
   return out;
 }
 
-// The public part of an order's decision record: the method and the reason, never the context file
-J public_decision(const J &j) {
+// The public part of an order's decision record: the method and, for an AI core, the reason; never the context file
+J public_decision(const J &j, bool reasons) {
   if(!j.is_object() || !j.contains("decision") || !j["decision"].is_object()) return J();
   J d = pick(j["decision"], {"run", "method", "reason", "spot", "read_tag", "call_put_ratio", "near_tag"});
+  if(!reasons) d.erase("reason");
   return d.empty() ? J() : d;
 }
 
@@ -97,9 +98,11 @@ J leg_row(const J &l) { return pick(l, {"symbol", "intent", "qty", "price", "fee
 // itself). The core's real name stays in the private admin export.
 const char *kPublicAiName = "AI Trader";
 const char *kPublicAiDescription = "Fully AI options trader: no fixed rules, it writes its own plan and risk policy, one goal: make money";
-// A rules core is published under its code name (core.json "public_name", with "public_description"), never its
+// A rules core is published under its code name (core.json "public_name"), never its
 // core name, style or owner (personal 12/08/2026: the owner's name and contact stay private in core.json "owner", so a
 // contributor's core can run and publish under a code name). Without a code name it shows as "Rules Trader".
+// Its rules are private too (12/24/2026): the export holds this general description, never core.json's own texts, and
+// none of the reasons of its trades and runs, which spell the rules out.
 const char *kPublicRulesName = "Rules Trader";
 const char *kPublicRulesDescription = "Fixed rules options trader: no AI, the same rules every run";
 
@@ -204,8 +207,9 @@ void scrub_json(J &j) {
 
 // Round trips from the journal (the validation and confidence pages): each entry (an opening fill) with what closed
 // it (closing fills that name it in their decision's entry_order, and the expiry / exercise / assignment of its
-// legs), its net P&L after fees and why it closed. Closed trades only, oldest first.
-J round_trips(const fs::path &journal, int *open_count) {
+// legs), its net P&L after fees and why it closed. Closed trades only, oldest first. reasons false (a rules core): no
+// entry reason, and "plan exit" without the plan's own words.
+J round_trips(const fs::path &journal, int *open_count, bool reasons) {
   struct Trip {
     J row;
     std::set<std::string> legs;
@@ -224,7 +228,8 @@ J round_trips(const fs::path &journal, int *open_count) {
     return v;
   };
   auto num = [](const J &j, const char *k) { return j.contains(k) && j[k].is_number() ? j[k].get<double>() : 0.0; };
-  auto finish = [&](Trip &t, const std::string &when, const std::string &why) {
+  auto finish = [&](Trip &t, const std::string &when, std::string why) {
+    if(!reasons && why.rfind("plan exit", 0) == 0) why = "plan exit";
     if(t.row.contains("closed_reasons")) {
       if(t.row["closed_reasons"].back() != why) t.row["closed_reasons"].push_back(why);
     } else {
@@ -276,7 +281,7 @@ J round_trips(const fs::path &journal, int *open_count) {
                  {"method", d.value("method", "")}, {"qty", j.value("qty", 0)}, {"legs", (int)syms.size()}};
         if(j.contains("net")) t.row["entry_net"] = j["net"];
         else if(j.contains("price")) t.row["entry_net"] = (in_ == "STO" ? -1 : 1) * num(j, "price");
-        if(d.contains("reason")) t.row["reason"] = d["reason"];
+        if(reasons && d.contains("reason")) t.row["reason"] = d["reason"];
         t.fees += num(j, "fee");
         for(const std::string &sy : syms) {
           t.legs.insert(sy);
@@ -367,7 +372,6 @@ J export_core(const std::string &root, const std::string &prod, const SiteExport
   J core;
   const bool ai = !is_rules_backend(info.cfg.model.backend);
   std::string code_name = manifest.is_object() ? scrub_text(manifest.value("public_name", std::string())) : "";
-  std::string code_desc = manifest.is_object() ? manifest.value("public_description", std::string()) : "";
   // The code name (core.json "public_name") when set, for the AI trader too (personal 12/08/2026: "mako")
   const std::string public_name = !code_name.empty() ? code_name : (ai ? kPublicAiName : kPublicRulesName);
   const std::vector<std::string> hide = private_terms(info, manifest, public_name);
@@ -375,8 +379,7 @@ J export_core(const std::string &root, const std::string &prod, const SiteExport
   out["host"] = h;
   out["public_names"] = 1;   // the site's guard: this export already holds only public names
   core["name"] = public_name;
-  core["description"] = ai ? std::string(kPublicAiDescription)
-                           : (code_desc.empty() ? std::string(kPublicRulesDescription) : replace_terms(code_desc, hide, public_name));
+  core["description"] = ai ? kPublicAiDescription : kPublicRulesDescription;
   core["enabled"] = info.enabled;
   core["model_kind"] = ai ? "ai" : "rules";
   core["underlyings"] = info.cfg.underlyings;
@@ -433,7 +436,7 @@ J export_core(const std::string &root, const std::string &prod, const SiteExport
         t["legs"] = J::array();
         for(const J &l : j["legs"]) t["legs"].push_back(leg_row(l));
       }
-      J d = public_decision(j);
+      J d = public_decision(j, ai);
       if(!d.is_null()) t["decision"] = d;
       tq.push_back(t);
     } else if(ev == "exercise" || ev == "assignment" || ev == "early_assignment" || ev == "cash_settlement" ||
@@ -468,13 +471,14 @@ J export_core(const std::string &root, const std::string &prod, const SiteExport
   out["days"] = days;
   out["trades"] = trades;
 
-  // The model's latest runs (decisions.jsonl): what it planned and why
+  // The model's latest runs (decisions.jsonl): what it planned and why (a rules core: no plan text)
   std::deque<J> rq;
   std::ifstream dl((fs::path(info.folder) / "decisions.jsonl").string());
   while(std::getline(dl, line)) {
     J j = J::parse(line, nullptr, false);
     if(!j.is_object() || !j.contains("run")) continue;
     J r = pick(j, {"run", "time", "ok", "plan_reason", "cost_usd"});
+    if(!ai) r.erase("plan_reason");
     int placed = 0, refused = 0;
     if(j.contains("entries") && j["entries"].is_array())
       for(const J &e : j["entries"]) (e.value("status", "") == "refused" ? refused : placed)++;
@@ -489,7 +493,7 @@ J export_core(const std::string &root, const std::string &prod, const SiteExport
 
   // Validation and confidence: every closed round trip, and the AI cost by day
   int open_trips = 0;
-  J trips = round_trips(fs::path(info.folder) / "journal.jsonl", &open_trips);
+  J trips = round_trips(fs::path(info.folder) / "journal.jsonl", &open_trips, ai);
   while(static_cast<int>(trips.size()) > opt.max_round_trips) trips.erase(trips.begin());
   J cost_by_day = J::object();
   std::ifstream cl((fs::path(info.folder) / "costs.jsonl").string());

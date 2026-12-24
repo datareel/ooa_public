@@ -5,7 +5,7 @@ Rules: [AGENTS.md](../../AGENTS.md) section 1. References: [../install.md](../in
 
 ## 1. The tests
 
-    ctest --test-dir cpp/build --output-on-failure            # 20 suites
+    ctest --test-dir cpp/build --output-on-failure            # every suite passes
     cpp/build/tests/test_agents                               # one suite, every test's name and result
 
 A suite prints `ok` or `FAIL` per test with the file and line of each failed check. The suites cover OCC symbols,

@@ -1,5 +1,9 @@
 # The shared options feed
 
+**Who reads it today (OSA since 12/19/2026):** OSA reads the unusual options activity
+(`activity/<day>/<SYM>.json`) as its options lean, and `latest.json` in its readiness and feed checks. It writes no request
+files; the ones left in `requests/` are from its earlier traders, too old to be used.
+
 One live options fetcher for OOA and OSA (the owner, 12/03/2026: "As long as we are not duplicating data feed we
 are ok"; "proceed with recommended"). OOA's cores host polls Alpaca's option snapshots (OPRA) for its underlyings
 every few seconds; it writes every complete poll to files that OSA (or anything else on the node) reads instead of
@@ -16,7 +20,7 @@ Sources: `AlpacaLiveSource::share` in `cpp/src/marketdata/alpaca.cpp`, `polled` 
 |---|---|
 | `<YYYY-MM-DD>/<SYM>.json` | the latest complete poll of SYM (US Eastern day folders; the last 5 days are kept) |
 | `latest.json` | `{"schema": "ooa_shared_options_latest/1", "day", "poll_seconds", "underlyings": {"SYM": epoch, ...}}` |
-| `requests/*.txt` | tickers other programs want polled: one per line, `#` comments; one file per program (OSA's AI cores: `osa_agents_<core>.txt`, from `python/osa_options/options_flow.py`). Rewrite the file to keep asking: a file not rewritten for 45 minutes (`--request-ttl-min`) is dropped |
+| `requests/*.txt` | tickers other programs want polled: one per line, `#` comments; one file per program. Rewrite the file to keep asking: a file not rewritten for 45 minutes (`--request-ttl-min`) is dropped |
 
 Both JSON files are written to a temporary name and renamed, so a reader never sees half a file.
 
@@ -45,8 +49,8 @@ so a parser of that API reads it as is. A poll that failed part way is not writt
 
 ## Reading it (OSA)
 
-**12/03/2026: OSA does not use this.** OSA's three option callers (the level map, the market reader's `news_options`, the news check) do **not** use the
-request files or this feed, and nothing in OSA changes (owner 12/03/2026, after a review of the numbers). Why:
+**12/03/2026, the earlier OSA:** its three option callers (the level map, the market reader's `news_options`, the news check) did **not** use the
+request files or the quotes in this feed (owner 12/03/2026, after a review of the numbers). Why:
 
 - **More calls, not fewer.** OSA's news check calls Alpaca's option snapshots on demand, when a news item is checked:
   254 checks on 12 names on 12/01, 349 on 19 names on 12/02 (about 300-700 calls a day), on small names the OOA
@@ -62,14 +66,15 @@ Request files are for a caller that needs a name **repeatedly and live during th
 on-demand or once-a-day read should call Alpaca itself.
 
 **Unusual options activity is not covered by this decision (owner 12/03: "OOA is going to supply OSA unusual options
-activity").** OSA is meant to read OOA's activity files read only: `activity/<YYYY-MM-DD ET>/<SYM>.json` and
+activity").** OSA reads OOA's activity files, read only: `activity/<YYYY-MM-DD ET>/<SYM>.json` and
 `activity_latest.json` (flags including `otm_call_buying`). That costs no Alpaca call: OOA computes them from the
 polls it already makes. They cover only the names the host polls (the OOA cores' own) and the +/- `strike_pct`
-window (plus the strikes the cores hold), so far OTM contracts outside it are not counted.
+window (plus the strikes the cores hold), so far OTM contracts outside it are not counted. A core's own far options
+(`far_chain`) are not in the feed or the activity either.
 
-For a reader that does:
+For a reader that needs the quotes:
 
-1. Write the ticker into your request file (`requests/osa_<caller>.txt`); the host adds it within its rescan
+1. Write the ticker into your request file (`requests/<caller>.txt`); the host adds it within its rescan
    (5 seconds) and polls it from then on, until the line is removed.
 2. Read `<today ET>/<SYM>.json`; use it when `epoch` is recent enough for you (the host polls every 15 seconds; a
    full pass over many names takes longer, see `latest.json`).

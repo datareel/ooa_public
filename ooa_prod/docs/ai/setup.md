@@ -42,7 +42,7 @@ traders of `automate/ooa_traders.example.json` (`stub_*` need no model or key).
     automate/ooa_cores.sh list
     automate/ooa_cores.sh promote test1        # the production core (the first one added already is)
 
-Adding, enabling, promoting and removing cores are trading decisions: the person's (AGENTS.md rule 5).
+Adding, enabling, promoting and removing cores are trading decisions: the person's (AGENTS.md rule 7).
 
 ## 5. Live and the process manager
 

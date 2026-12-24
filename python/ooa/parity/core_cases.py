@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 from ooa.core import (Date, SimClock, EventQueue, Timer, add_days, civil_from_days, date_text,  # noqa: E402
                       days_from_civil, default_contract, eastern_dst, eastern_iso, eastern_to_utc, parse_date,
                       parse_occ, parse_time, utc_to_eastern_date, weekday)
+from ooa.core.calendar import early_close_day, market_close_minute  # noqa: E402
 
 
 def make_cases(seed=20261203):
@@ -82,6 +83,10 @@ def make_cases(seed=20261203):
     for _ in range(300):
         add('pt', '%04d-%02d-%02dT%02d:%02d:%02d' % (rnd.randint(2007, 2040), rnd.randint(1, 12), rnd.randint(1, 28),
                                                      rnd.randint(0, 23), rnd.randint(0, 59), rnd.randint(0, 59)))
+    for y in range(2025, 2030):   # early closes
+        for m, lo, hi in ((7, 1, 7), (11, 20, 31), (12, 20, 32)):
+            for d in range(lo, min(hi, 31 if m == 11 else 32)):
+                add('ec', y, m, d)
     for _ in range(200):
         ops, n = [], 0
         for _ in range(rnd.randint(1, 30)):
@@ -116,6 +121,9 @@ def answer(f):
         return str(weekday(Date(I(2), I(3), I(4))))
     if cmd == 'add':
         return date_text(add_days(Date(I(2), I(3), I(4)), I(5)))
+    if cmd == 'ec':
+        d = Date(I(2), I(3), I(4))
+        return '%d %d' % (early_close_day(d), market_close_minute(d))
     if cmd == 'dst':
         return '1' if eastern_dst(Date(I(2), I(3), I(4)), I(5)) else '0'
     if cmd == 'e2u':

@@ -231,7 +231,7 @@ void Session::handle(const Event &e, Timestamp) {
     const auto &u = std::get<UnderlyingQuote>(e.payload);
     spots_[u.symbol] = u.price;
     spot_times_[u.symbol] = now_;
-    stock_quotes_[u.symbol] = StockQuote{u.bid, u.ask, u.price};
+    stock_quotes_[u.symbol] = StockQuote{u.bid, u.ask, u.price, u.ts};
     for(auto &kv : orders_)   // the stock orders working on this ticker
       if(!router_ && kv.second.is_stock() && kv.second.stock == u.symbol && working(kv.second.state)) work_stock(kv.second);
     break;
@@ -626,7 +626,28 @@ std::string Session::validate_combo(Order &o) {
   return "";
 }
 
+bool Session::stock_stale(const std::string &ticker) const {
+  if(cfg_.max_stock_age_sec <= 0) return false;
+  auto it = stock_quotes_.find(ticker);
+  return it != stock_quotes_.end() && it->second.ts > 0 &&
+         now_ - it->second.ts > static_cast<Timestamp>(cfg_.max_stock_age_sec) * kNsPerSecond;
+}
+
+void Session::note_stale(const Order &o, const std::string &symbol, Timestamp quote_ts) {
+  if(!stale_noted_.insert(o.id).second) return;
+  journal_.append(now_, "quote_stale", JsonObj()
+                                           .add("order_id", o.id)
+                                           .add("symbol", symbol)
+                                           .add("quote_time", eastern_iso(quote_ts))
+                                           .add("age_sec", static_cast<std::int64_t>((now_ - quote_ts) / kNsPerSecond))
+                                           .add("reason", "no fill on a stale quote: the order waits for a fresh one"));
+}
+
 void Session::work(Order &o, const QuoteUpdate &q) {
+  if(stale(q)) {   // neither a stop nor a fill on it
+    note_stale(o, o.contract.to_compact(), q.ts);
+    return;
+  }
   if((o.type == OrderType::Stop || o.type == OrderType::StopLimit) && !o.triggered) {
     if(!stop_triggered(o, q)) return;
     o.triggered = true;
@@ -738,6 +759,10 @@ std::string Session::validate_stock(Order &o) {
 }
 
 void Session::work_stock(Order &o) {
+  if(stock_stale(o.stock)) {
+    note_stale(o, o.stock, stock_quotes_[o.stock].ts);
+    return;
+  }
   const bool buy = side_of(o.intent) == Side::Buy;
   Price px = stock_price(o.stock, buy);
   if(px <= 0) return;
@@ -778,7 +803,13 @@ void Session::work_stock(Order &o) {
 
 void Session::work_combo(Order &o) {
   std::vector<const QuoteUpdate *> qs;
-  for(const OrderLeg &l : o.legs) qs.push_back(quote(l.contract));
+  for(const OrderLeg &l : o.legs) {
+    qs.push_back(quote(l.contract));
+    if(qs.back() && stale(*qs.back())) {   // one old leg makes the whole net old
+      note_stale(o, l.contract.to_compact(), qs.back()->ts);
+      return;
+    }
+  }
   ComboFill cf = simulate_combo(o, qs, cfg_.fill);
   if(!cf.fills) return;
   fill_combo(o, o.remaining(), cf.net, cf.leg_prices, 0, false);
@@ -909,8 +940,9 @@ void Session::schedule_close(Timestamp t) {
   Date d = utc_to_eastern_date(t);
   std::string name = "close:" + date_text(d);
   if(!timers_.insert(name).second) return;
-  // One second after the 4:00 PM close, so prints stamped 16:00:00 are seen first
-  queue_.push(eastern_to_utc(d, 16, 0, 1), Timer{next_timer_id_++, name});
+  // One second after the 4:00 PM close (1:00 PM on an early close), so prints stamped at the close are seen first
+  int close = market_close_minute(d);
+  queue_.push(eastern_to_utc(d, close / 60, close % 60, 1), Timer{next_timer_id_++, name});
 }
 
 void Session::schedule_expiry(const Contract &c) {
@@ -1070,7 +1102,7 @@ Mark Session::mark(const OccSymbol &c) const {
   const QuoteUpdate *q = quote(c);
   if(q && q->bid > 0 && q->ask > 0) {
     m.price = (q->bid + q->ask) / 2;
-    m.source = "mid";
+    m.source = stale(*q) ? "stale" : "mid";   // stale: still the best value for the books, no reason to trade
     return m;
   }
   Contract ct = contract_of(c);

@@ -114,6 +114,101 @@ TEST(liquidity_floor_rules) {
   CHECK(liquidity_floor(u, c).find("volume 9") != std::string::npos);
 }
 
+// 12/22/2026 (simulator finding 1): in a data outage an order filled on a 345 s old quote
+TEST(no_fill_or_mid_mark_on_a_stale_quote) {
+  const char *C = "XYZ261218C00100000", *D = "XYZ261218C00105000";
+  auto held = [](MarketRecord r, const char *made) {   // a poll's record whose exchange quote is older
+    r.quote_ts = et(made);
+    return r;
+  };
+  SessionConfig cfg = base_config();
+  cfg.account_type = "margin";
+  cfg.max_quote_age_sec = 60;
+  cfg.max_stock_age_sec = 180;
+  Run r(cfg, et("2026-12-14T10:00:00"));
+  OrderSubmit combo;
+  combo.type = "market";
+  combo.quantity = 1;
+  combo.legs = {{*parse_occ(C), "BTO", 1}, {*parse_occ(D), "STO", 1}};
+  OrderSubmit shares;
+  shares.stock = "XYZ";
+  shares.intent = "BTO";
+  shares.quantity = 10;
+  shares.type = "market";
+  std::uint64_t limit_id = 0, combo_id = 0, stock_id = 0;
+  bool sent = false;
+  std::string mark_old, mark_new;
+  r.session.set_hook([&](Session &s, const Event &e, Timestamp now) {
+    if(!sent && now == et("2026-12-14T10:01:01") && e.type() == EventType::Underlying) {
+      sent = true;
+      mark_old = s.mark(*parse_occ(C)).source;
+      CHECK_EQ(s.mark(*parse_occ(C)).price, usd("2.05"));   // still valued at its mid
+      limit_id = s.submit(order("BTO", C, 1));
+      combo_id = s.submit(combo);
+      CHECK_EQ(s.order(limit_id)->filled, std::int64_t(0));
+      CHECK_EQ(s.order(combo_id)->filled, std::int64_t(0));
+    }
+    if(now == et("2026-12-14T10:01:10") && e.type() == EventType::Quote) {
+      mark_new = s.mark(*parse_occ(C)).source;
+      CHECK_EQ(s.order(limit_id)->filled, std::int64_t(1));
+      CHECK_EQ(s.order(combo_id)->filled, std::int64_t(0));   // its other leg is still old
+    }
+    if(!stock_id && now == et("2026-12-14T10:10:00") && e.type() == EventType::Quote) {
+      stock_id = s.submit(shares);   // the last stock price is from 10:01:01
+      CHECK_EQ(s.order(stock_id)->filled, std::int64_t(0));
+    }
+  });
+  VectorSource src({opt("2026-12-14T10:00:00", C, "2.00", "2.10"), opt("2026-12-14T10:00:00", D, "0.90", "1.00"),
+                    held(opt("2026-12-14T10:01:01", D, "0.90", "1.00"), "2026-12-14T10:00:00"),   // answered again, but frozen
+                    und("2026-12-14T10:01:01", "XYZ", "101"), opt("2026-12-14T10:01:10", C, "2.20", "2.30"),
+                    opt("2026-12-14T10:01:20", D, "1.00", "1.10"), opt("2026-12-14T10:10:00", C, "2.20", "2.30"),
+                    und("2026-12-14T10:10:15", "XYZ", "102")});
+  r.session.run(src);
+  CHECK(sent);
+  CHECK_EQ(mark_old, std::string("stale"));
+  CHECK_EQ(mark_new, std::string("mid"));
+  CHECK_EQ(money_text(r.session.order(limit_id)->average_price()), std::string("2.3"));   // the fresh ask, not the old 2.10
+  CHECK_EQ(r.session.order(combo_id)->filled, std::int64_t(1));
+  CHECK_EQ(r.session.order(stock_id)->filled, std::int64_t(10));
+  CHECK_EQ(r.events("quote_stale").size(), std::size_t(3));   // one line per order, not one per tick
+  CHECK(r.events("quote_stale")[0].find("\"age_sec\": 61") != std::string::npos);
+  CHECK(r.session.violations().empty());
+  // Off (a replay's default): as before
+  cfg.max_quote_age_sec = cfg.max_stock_age_sec = 0;
+  Run old(cfg, et("2026-12-14T10:00:00"));
+  bool done = false;
+  old.session.set_hook([&](Session &s, const Event &e, Timestamp) {
+    if(done || e.type() != EventType::Underlying) return;
+    done = true;
+    CHECK_EQ(s.mark(*parse_occ(C)).source, std::string("mid"));
+    CHECK_EQ(s.order(s.submit(order("BTO", C, 1)))->filled, std::int64_t(1));
+  });
+  VectorSource late({opt("2026-12-14T10:00:00", C, "2.00", "2.10"), und("2026-12-14T10:30:00", "XYZ", "101")});
+  old.session.run(late);
+  CHECK(done);
+  CHECK(old.events("quote_stale").empty());
+}
+
+// A stop order is not triggered by an old quote either
+TEST(stop_waits_for_a_fresh_quote) {
+  const char *C = "XYZ261218C00100000";
+  SessionConfig cfg = base_config();
+  cfg.max_quote_age_sec = 60;
+  Run r(cfg, et("2026-12-14T10:00:00"));
+  r.session.schedule_order(et("2026-12-14T10:00:01"), order("BTO", C, 1));
+  OrderSubmit st = order("STC", C, 1);
+  st.type = "stop";
+  st.stop = usd("1.50");
+  r.session.schedule_order(et("2026-12-14T10:00:02"), st);
+  MarketRecord frozen = opt("2026-12-14T10:05:00", C, "1.00", "1.10");
+  frozen.quote_ts = et("2026-12-14T10:01:00");
+  VectorSource src({opt("2026-12-14T10:00:00", C, "2.00", "2.10"), frozen, opt("2026-12-14T10:06:00", C, "1.40", "1.50")});
+  r.session.run(src);
+  auto t = r.events("stop_triggered");
+  CHECK_EQ(t.size(), std::size_t(1));
+  if(!t.empty()) CHECK(t[0].find("1.4") != std::string::npos);
+}
+
 TEST(fee_schedule_from_config) {
   const char *t = std::getenv("TMPDIR");
   std::string path = std::string(t && *t ? t : "/tmp") + "/ooa_test_fees_" + std::to_string(::getpid()) + ".cfg";

@@ -14,6 +14,9 @@ set -u
 # never touch a real key store: the gates use canned answers only
 export OOA_KEYS_DB=/nonexistent/ooa_parity_keys.ehd
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+# Never the person's own data (a cores host writes OSA's watch list): the gates set their own scratch folders
+export OSA_DATA=/nonexistent/ooa_test_osa_data OSA_V2_DATA=/nonexistent/ooa_test_osa_v2_data
+export OOA_DATA=/nonexistent/ooa_test_ooa_data OCA_DATA=/nonexistent/ooa_test_oca_data
 PROD=${HOME}/git/ooa_prod
 [ -d "${PROD}/cpp/src/pricing" ] || PROD=${HERE}/ooa_prod
 KEEP=0

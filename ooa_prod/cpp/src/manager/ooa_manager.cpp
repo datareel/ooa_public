@@ -47,6 +47,7 @@ NOT FINANCIAL ADVICE: for data analysis only; see NOTICE.
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -119,11 +120,18 @@ J default_config() {
            {"check_seconds", 15},
            {"max_restarts_per_day", 6},
            {"restart_wait_seconds", 60},
+           {"backup_host", ""},          // an ssh name: the option quote database is replicated there (ooa_db_backup.sh)
+           {"backup_from", ""},          // only the node with this short host name sends ("": any; this file is mirrored)
+           {"backup_seconds", 60},
+           {"backup_nightly", "17:30"},
            {"host_args", J::array()},
-           {"holidays", kHolidays}};
+           {"holidays", kHolidays},
+           {"early_closes", J::array()}};
 }
 
-J load_config(const Paths &p) {
+// The settings from the file. last: the ones in use (the running manager), kept when the file is broken; without them
+// (its start, `plan`) the defaults
+J load_config(const Paths &p, const J &last = J(), std::string *bad = nullptr) {
   fs::create_directories(p.etc);
   std::ifstream in(p.config);
   if(!in) {
@@ -133,10 +141,30 @@ J load_config(const Paths &p) {
   }
   J j = J::parse(in, nullptr, false);
   if(!j.is_object()) {
-    std::cerr << "ooa_manager: " << p.config << " does not parse; using the defaults\n";
-    return default_config();
+    const bool keep = last.is_object() && !last.empty();
+    const std::string why = p.config + " does not parse; " + (keep ? "the settings in use stay" : "using the defaults");
+    if(bad) *bad = why;
+    else std::cerr << "ooa_manager: " << why << "\n";
+    return keep ? last : default_config();
   }
   J d = default_config();
+  // A wrong value would end the manager or move the window: refused by name, the one in use (or the default) stays
+  for(auto it = d.begin(); it != d.end(); ++it) {
+    if(!j.contains(it.key())) continue;
+    const J &v = j[it.key()];
+    bool ok = v.type() == it->type() || (v.is_number() && it->is_number());
+    if(ok && v.is_number()) ok = v.get<double>() >= 0 && v.get<double>() <= 86400;
+    if(ok && (it.key() == "start" || it.key() == "stop" || it.key() == "backup_nightly")) {
+      int h = 0, m = 0;
+      char end = 0;
+      ok = std::sscanf(v.get<std::string>().c_str(), "%d:%d%c", &h, &m, &end) == 2 && h >= 0 && h <= 23 && m >= 0 && m <= 59;
+    }
+    if(ok) continue;
+    const std::string why = p.config + ": " + it.key() + " " + v.dump() + " is wrong; ";
+    j[it.key()] = last.is_object() && last.contains(it.key()) ? last[it.key()] : it.value();
+    if(bad) *bad += (bad->empty() ? "" : " | ") + why + "it stays " + j[it.key()].dump();
+    else std::cerr << "ooa_manager: " << why << "it is " << j[it.key()].dump() << "\n";
+  }
   for(auto it = d.begin(); it != d.end(); ++it)
     if(!j.contains(it.key())) j[it.key()] = it.value();
   return j;
@@ -151,7 +179,7 @@ int hhmm(const std::string &s, int dflt) {
 struct Plan {
   std::string date;
   int now_min = 0, start_min = 0, stop_min = 0;
-  bool market_day = false, in_window = false, should_run = false;
+  bool market_day = false, in_window = false, should_run = false, early_close = false;
   std::string why;
 };
 
@@ -163,6 +191,14 @@ Plan plan_now(const J &cfg, bool paused) {
   pl.now_min = sod / 60;
   pl.start_min = hhmm(cfg.value("start", "09:30"), 9 * 60 + 30);
   pl.stop_min = hhmm(cfg.value("stop", "16:15"), 16 * 60 + 15);
+  // An early close (1:00 PM: the day after Thanksgiving, Christmas Eve): the host stops as long after it as the
+  // configured stop is after 4:00 PM (13:15 with the defaults); "early_closes" in the config adds dates
+  bool early = early_close_day(d);
+  if(cfg.contains("early_closes") && cfg["early_closes"].is_array())
+    for(const J &e : cfg["early_closes"])
+      if(e.is_string() && e.get<std::string>() == pl.date) early = true;
+  if(early) pl.stop_min = std::min(pl.stop_min, 13 * 60 + std::max(0, pl.stop_min - 16 * 60));
+  pl.early_close = early;
   int wd = weekday(d);
   std::set<std::string> hol;
   if(cfg.contains("holidays") && cfg["holidays"].is_array())
@@ -173,7 +209,7 @@ Plan plan_now(const J &cfg, bool paused) {
   if(!cfg.value("enabled", true)) pl.why = "disabled in the config";
   else if(paused) pl.why = "paused";
   else if(!pl.market_day) pl.why = hol.count(pl.date) ? "market holiday" : "weekend";
-  else if(!pl.in_window) pl.why = "outside the window";
+  else if(!pl.in_window) pl.why = early ? "outside the window (early close)" : "outside the window";
   else {
     pl.should_run = true;
     pl.why = "market day, inside the window";
@@ -242,6 +278,16 @@ public:
       }
     }
     stop_host("manager stopping");
+    // The last minute of the day's quotes, so a planned move to the other node loses none
+    if(!backup_host().empty()) {
+      stop_backup();
+      start_backup("live", 20);
+      for(int i = 0; i < 125 && backup_; i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        reap_backup();
+      }
+      stop_backup();
+    }
     write_status("stopped");
     log("manager stopped");
     fs::remove(p_.pidfile);
@@ -250,7 +296,14 @@ public:
 
 private:
   void tick() {
-    cfg_ = load_config(p_);
+    std::string bad;
+    const J now = load_config(p_, cfg_, &bad);
+    if(bad != bad_config_ && !bad.empty()) log("WARNING - " + bad);
+    bad_config_ = bad;
+    if(cfg_.is_object() && !cfg_.empty() && now != cfg_)
+      for(auto it = now.begin(); it != now.end(); ++it)
+        if(!cfg_.contains(it.key()) || cfg_[it.key()] != *it) log("settings: " + it.key() + " " + (cfg_.contains(it.key()) ? cfg_[it.key()].dump() : "none") + " -> " + it->dump());
+    cfg_ = now;
     bool paused = fs::exists(p_.pausefile);
     Plan pl = plan_now(cfg_, paused);
     if(pl.date != day_) {
@@ -272,7 +325,91 @@ private:
     } else if(!pl.should_run && host_) {
       stop_host(pl.why);
     }
+    backup_tick(pl);
     write_status(paused ? "paused" : "running", &pl);
+  }
+
+  // ---- the option quote database on the backup node (automate/ooa_db_backup.sh): one child at a time, never waited for ----
+  // "" = nothing to do here: no backup is set, or this node is not the one that sends
+  std::string backup_host() const {
+    const std::string from = cfg_.value("backup_from", std::string());
+    char name[256] = {};
+    if(!from.empty() && gethostname(name, sizeof(name) - 1) == 0 && std::string(name).substr(0, std::string(name).find('.')) != from) return "";
+    return cfg_.value("backup_host", std::string());
+  }
+
+  void backup_tick(const Plan &pl) {
+    reap_backup();
+    if(backup_ || backup_host().empty()) return;
+    const std::time_t now = std::time(nullptr);
+    if(host_) {
+      if(now - backup_last_ >= std::max(15, cfg_.value("backup_seconds", 60))) start_backup("live", 300);
+      return;
+    }
+    // The closed days, once a day after backup_nightly (tried again every 30 minutes until it worked)
+    const std::string mark = p_.var + "/backup_nightly_done";
+    std::string done;
+    std::ifstream(mark) >> done;
+    if(done != pl.date && pl.now_min >= hhmm(cfg_.value("backup_nightly", "17:30"), 17 * 60 + 30) && now - nightly_last_ >= 1800)
+      start_backup("nightly", 4 * 3600);
+  }
+
+  void start_backup(const std::string &mode, int limit_sec) {
+    const std::string host = backup_host(), script = p_.repo + "/automate/ooa_db_backup.sh", limit = std::to_string(limit_sec);
+    backup_mode_ = mode;
+    backup_day_ = day_;
+    (mode == "live" ? backup_last_ : nightly_last_) = std::time(nullptr);
+    pid_t pid = fork();
+    if(pid < 0) return;
+    if(pid == 0) {
+      setpgid(0, 0);
+      int fd = open((p_.logs + "/ooa_db_backup.log").c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+      if(fd >= 0) {
+        dup2(fd, 1);
+        dup2(fd, 2);
+        close(fd);
+      }
+      int nul = open("/dev/null", O_RDONLY);
+      if(nul >= 0) dup2(nul, 0);
+      close(lock_fd_);
+      std::signal(SIGTERM, SIG_DFL);
+      std::signal(SIGINT, SIG_DFL);
+      setenv("OOA_BACKUP_HOST", host.c_str(), 1);
+      setenv("OOA_DATA", p_.data.c_str(), 1);
+      execlp("timeout", "timeout", "-k", "10", limit.c_str(), script.c_str(), mode.c_str(), static_cast<char *>(nullptr));
+      _exit(127);
+    }
+    backup_ = pid;
+  }
+
+  void reap_backup() {
+    int st = 0;
+    if(!backup_ || waitpid(backup_, &st, WNOHANG) != backup_) return;
+    backup_ = 0;
+    const int rc = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+    J &b = backup_state_[backup_mode_];
+    // Said once when it starts to fail and once when it works again, not every minute
+    if(!b.is_object() || (b.value("exit", 0) == 0) != (rc == 0)) {
+      if(rc) log("WARNING - option quotes to " + backup_host() + ", " + backup_mode_ + ": exit " + std::to_string(rc) + " (ooa_db_backup.log)");
+      else if(b.is_object()) log("option quotes to " + backup_host() + ", " + backup_mode_ + ": works again");
+    }
+    b["exit"] = rc;
+    b["time"] = now_text();
+    if(rc == 0) b["last_ok"] = now_text();
+    if(rc == 0 && backup_mode_ == "nightly") std::ofstream(p_.var + "/backup_nightly_done") << backup_day_ << "\n";
+  }
+
+  void stop_backup() {
+    if(!backup_) return;
+    kill(-backup_, SIGTERM);
+    for(int i = 0; i < 50 && backup_; i++) {
+      reap_backup();
+      if(backup_) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if(!backup_) return;
+    kill(-backup_, SIGKILL);
+    waitpid(backup_, nullptr, 0);
+    backup_ = 0;
   }
 
   std::string host_log() const { return p_.logs + "/ooa_cores_host_" + day_ + ".log"; }
@@ -352,6 +489,7 @@ private:
   void write_status(const std::string &state, const Plan *pl = nullptr) {
     J s = {{"time", now_text()}, {"state", state}, {"pid", getpid()}, {"host_pid", host_},
            {"host_running", host_ != 0}, {"restarts_today", restarts_}, {"gave_up_today", given_up_}};
+    if(!backup_state_.empty()) s["backup"] = backup_state_;
     if(host_) s["host_started"] = static_cast<std::int64_t>(host_started_);
     if(pl)
       s["plan"] = {{"date", pl->date}, {"window", hm(pl->start_min) + "-" + hm(pl->stop_min)}, {"market_day", pl->market_day},
@@ -371,12 +509,17 @@ private:
 
   Paths p_;
   J cfg_ = default_config();
+  std::string bad_config_;   // the last complaint about the file (logged once)
   int lock_fd_ = -1;
   pid_t host_ = 0;
   std::time_t host_started_ = 0, last_exit_ = 0;
   bool stopped_by_us_ = false, given_up_ = false;
   int restarts_ = 0;
   std::string day_;
+  pid_t backup_ = 0;
+  std::string backup_mode_, backup_day_;
+  std::time_t backup_last_ = 0, nightly_last_ = 0;
+  J backup_state_ = J::object();
 };
 
 int start_background(const Paths &p, const char *self, bool quiet) {
@@ -468,6 +611,10 @@ int main(int argc, char **argv) {
       if(s.contains("plan"))
         std::cout << "plan: " << s["plan"].value("date", "") << " window " << s["plan"].value("window", "") << ": "
                   << s["plan"].value("why", "") << "\n";
+      if(s.contains("backup"))
+        for(auto it = s["backup"].begin(); it != s["backup"].end(); ++it)
+          std::cout << "option quotes to the backup, " << it.key() << ": " << (it->value("exit", 0) ? "FAILS, last worked " : "ok, ")
+                    << it->value("last_ok", "never") << "\n";
       std::cout << "as of " << s.value("time", "") << (fs::exists(p.pausefile) ? " (PAUSED)" : "") << "\n";
     }
     return 0;

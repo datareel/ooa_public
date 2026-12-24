@@ -27,7 +27,7 @@ NOT FINANCIAL ADVICE: for data analysis only; see NOTICE.
 // ----------------------------------------------------------- //
 // Pricing inputs from ooa's core types:
 //
-//   expiry_cutoff()        when a contract's value is fixed: 4:00 PM ET on the expiration date (PM settled), or
+//   expiry_cutoff()        when a contract's value is fixed: 4:00 PM ET (1:00 PM on an early close) on the expiration date (PM settled), or
 //                          9:30 AM ET, the opening print (AM settled: SPX/NDX/RUT/DJX/VIX standard monthlies)
 //   years_to_expiry()      calendar time from a SimClock time to that cutoff, ACT/365 (0 once past)
 //   RateCurve              a flat rate, or zero rates at tenors (years) interpolated linearly, flat beyond the ends

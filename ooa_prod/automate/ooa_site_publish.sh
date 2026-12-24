@@ -135,10 +135,24 @@ case "$cmd" in
   export) do_export ;;
   once) do_export && do_upload ;;
   loop)
-    every="${2:-${OOA_SITE_EVERY:-300}}"
-    trap 'do_export && do_upload; exit 0' TERM INT    # one last publish with the host's final snapshot
+    # Each round is a new `once`: ~/.config/ooa/ooa.env (the upload switch, the interval) is read again, no restart
+    # needed. A broken ooa.env: this round uses the settings read before it.
+    ENVF="$HOME/.config/ooa/ooa.env"
+    round() {
+      if [ -f "$ENVF" ] && ! bash -n "$ENVF" 2>/dev/null; then
+        log "ERROR - $ENVF has a syntax error: the settings read before it stay in use"
+        do_export && do_upload
+        return
+      fi
+      bash "$0" once
+      # shellcheck disable=SC1090
+      [ -f "$ENVF" ] && source "$ENVF"
+    }
+    trap 'round; exit 0' TERM INT    # one last publish with the host's final snapshot
     while true; do
-      do_export && do_upload
+      round
+      every="${2:-${OOA_SITE_EVERY:-300}}"
+      [[ "$every" =~ ^[0-9]+$ ]] && [ "$every" -ge 10 ] || { log "WARNING - OOA_SITE_EVERY '$every' is wrong: 300"; every=300; }
       sleep "$every" & wait $!
     done ;;
   *) sed -n 7,30p "$0"; exit 1 ;;

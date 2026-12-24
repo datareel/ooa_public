@@ -20,6 +20,7 @@ import filecmp
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -55,6 +56,24 @@ def trader(rnd, i):
                        if rnd.random() < .7}
     if rnd.random() < .35:
         t['ai_policy'] = True
+    if rnd.random() < .6:   # the settings of 12/14 to 12/23/2026
+        t.update({k: v for k, v in {
+            'last_entry': rnd.choice(['14:30', '10:45', '', '25:00']), 'flat_by': rnd.choice(['15:45', '13:00', '']),
+            'tp_sl_basis': rnd.choice(['mid', 'paid']), 'exit_style': rnd.choice(['mid_walk', 'mid_walk', 'market']),
+            'exit_walk_steps': rnd.choice([1, 2, 4]), 'exit_walk_sec': rnd.choice([20, 300, 900]), 'combo_width_cap': rnd.random() < .7,
+            'credit_stop_max_ratio': rnd.choice([0, 0.5, 1.0]), 'prompt_notes': rnd.choice(['one note', ['first', 'second']]),
+            'technicals': rnd.random() < .7}.items() if rnd.random() < .5})
+    if rnd.random() < .35:
+        lim = t.setdefault('limits', {})
+        lim['max_period_premium'] = rnd.choice(['300', '900', '4000'])
+        lim['premium_period_months'] = rnd.choice([1, 3, 12])
+        if rnd.random() < .5:
+            lim['max_open_premium'] = rnd.choice(['250', '1500'])
+        if rnd.random() < .4:
+            lim['long_options_only'] = True
+    if rnd.random() < .2:
+        t['far_chain'] = {'right': rnd.choice(['put', 'call', 'both']), 'min_days': rnd.choice([5, 30]), 'max_days': 180,
+                          'min_otm_pct': rnd.choice([0, 5]), 'max_otm_pct': 45}
     if rnd.random() < .08:
         t['enabled'] = False
     return t
@@ -147,9 +166,14 @@ def fixtures(d):
                                     'rating': ['up', 'down', 'neutral', 'upgrade'][j], 'symbols': syms}))
     for day in range(6, 18):
         with open(os.path.join(news, '2026-12-%02d.jsonl' % day), 'w') as f:
-            for dd, it in items:
+            for n, (dd, it) in enumerate(items):
                 if dd == day:
                     f.write(json.dumps(it) + '\n')
+                    if n % 3 == 0:   # given twice, the second time corrected (one item: the same id)
+                        one = dict(it, id='n%d' % n)
+                        f.write(json.dumps(one) + '\n' + json.dumps(dict(one, title=it['title'] + ' corrected', rating='down')) + '\n')
+                elif dd == day - 1 and n % 6 == 0:   # given again the next day
+                    f.write(json.dumps(dict(it, id='n%d' % n)) + '\n')
             f.write('not json\n')
     # Standalone (OOA_STANDALONE=1): its own Alpaca ideas and news under the OOA data folder
     ideas = os.path.join(d, 'ooa', 'ideas')
@@ -166,6 +190,17 @@ def fixtures(d):
     return osa, os.path.join(d, 'ooa')
 
 
+# The price checklist's title differs between ooa_prod and its public copy
+CHECKLIST = re.compile(rb'bars: the \w+ checklist \(')
+
+
+def same_file(a, b):
+    if filecmp.cmp(a, b, shallow=False):
+        return True
+    x, y = (CHECKLIST.sub(b'bars: the checklist (', open(f, 'rb').read()) for f in (a, b))
+    return x == y
+
+
 def same_tree(a, b):
     """'' when the folders hold the same files with the same bytes, else the first difference."""
     for root, dirs, files in os.walk(a):
@@ -177,7 +212,7 @@ def same_tree(a, b):
                 sorted(files) != sorted(f for f in os.listdir(other) if os.path.isfile(os.path.join(other, f))):
             return 'different entries in ' + rel
         for f in files:
-            if not filecmp.cmp(os.path.join(root, f), os.path.join(other, f), shallow=False):
+            if not same_file(os.path.join(root, f), os.path.join(other, f)):
                 return 'file differs: ' + os.path.join(rel, f)
     return ''
 
@@ -208,6 +243,9 @@ def main(argv):
                 '--days', str(rnd.randint(2, 8)), '--expiries', ','.join(exps), '--strikes', strikes]
         if rnd.random() < .2:
             args += ['--until', '2026-12-09T12:00:00']
+        elif i % 4 == 3:   # Christmas week: 12/24 closes at 1:00 PM
+            args += ['--start', '2026-12-21']
+            args[args.index('--expiries') + 1] = '2026-12-24,2026-12-31'
         out = os.path.join(d, 'out')
         results = {}
         env_i = dict(env, OOA_STANDALONE='1') if i % 3 == 2 else env   # a third standalone (own ideas and news)

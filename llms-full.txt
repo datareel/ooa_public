@@ -177,7 +177,7 @@ rests with the user. Naming an AI tool or model here is a reference only, not an
 | `docs/` | install, quickstart, operations, CLI, cores, manager, configuration ([docs/README.md](docs/README.md)) |
 | `docs/ai/` | these task guides |
 | `data/samples/` | the fee schedule and OCC symbol samples |
-| `python/ooa_oi/` | optional open interest from Yahoo |
+| `python/ooa_oi/` | optional open interest from Yahoo ([python/README.md](python/README.md)) |
 
 ## 3. The tasks
 
@@ -196,7 +196,7 @@ rests with the user. Naming an AI tool or model here is a reference only, not an
 
     cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
     nice -n 10 cmake --build cpp/build -j4
-    ctest --test-dir cpp/build --output-on-failure      # 20 suites, all pass; the live Alpaca test skips without keys
+    ctest --test-dir cpp/build --output-on-failure      # every suite passes; the live Alpaca test skips without keys
     automate/ooa_engine.sh demo                          # synthetic quotes, API on 127.0.0.1:8787
     automate/ooa_launcher.sh                             # the windows (needs the static wxWidgets build)
     automate/ooa_ai_traders.sh demo                      # the example AI traders on the demo quotes (stub models)
@@ -278,7 +278,7 @@ step that changes `~/3plibs`: ask first. Configure it static (`--disable-shared`
 
     ctest --test-dir cpp/build --output-on-failure
 
-20 suites, all expected to pass. Without Alpaca keys in the environment the one live test prints `skipped`; without
+Every suite is expected to pass. Without Alpaca keys in the environment the one live test prints `skipped`; without
 the windows `test_gui_start` is skipped. A failure is a stop-and-report (troubleshooting.md), not something to
 patch around.
 
@@ -340,7 +340,7 @@ traders of `automate/ooa_traders.example.json` (`stub_*` need no model or key).
     automate/ooa_cores.sh list
     automate/ooa_cores.sh promote test1        # the production core (the first one added already is)
 
-Adding, enabling, promoting and removing cores are trading decisions: the person's (AGENTS.md rule 5).
+Adding, enabling, promoting and removing cores are trading decisions: the person's (AGENTS.md rule 7).
 
 ## 5. Live and the process manager
 
@@ -545,12 +545,13 @@ Then a live engine with the API and the windows:
 ## 4. OSA on the same node
 
 When Open Stock Analysis runs on the node, OOA reads its files instead of paying for a second feed: the stock price
-from OSA's live minute bars (`$OSA_DATA/market/feed/<day>/bars.jsonl`), open interest from OSA's daily chain files,
+from OSA's live bars (`$OSA_DATA/market/feed/<day>/bars.jsonl`), open interest from OSA's daily chain files,
 OSA's news and screener as ideas for the AI cores ([../cores.md](../cores.md)). `OSA_DATA` defaults to `~/osa_data`.
-OOA only reads OSA's files; it never writes them.
+OOA only reads OSA's files, but for one small list it keeps there: the cores' underlyings
+(`$OSA_DATA/market/inputs/extra_symbols.txt`), so OSA's feed and profiles cover them.
 
-OOA in turn writes every complete options poll to the shared options feed (`$OOA_DATA/feed/options/`) for OSA and
-other programs, which ask for more tickers with request files ([../shared_options_feed.md](../shared_options_feed.md)).
+OOA in turn writes every complete options poll to the shared options feed (`$OOA_DATA/feed/options/`) with the
+unusual options activity OSA reads; other programs can ask for more tickers with request files ([../shared_options_feed.md](../shared_options_feed.md)).
 
 ## 5. Standalone (no OSA on the node)
 
@@ -576,7 +577,7 @@ The live check shows polls and no poll errors, the cores host's `host.log` shows
 
 # Connecting the AI trader backends
 
-Rules: [AGENTS.md](../../AGENTS.md) section 1 (rules 2 and 5). References: [../cores.md](../cores.md), ooa_public
+Rules: [AGENTS.md](../../AGENTS.md) section 1 (rules 2 and 7). References: [../cores.md](../cores.md), ooa_public
 `docs/ai_traders.md`, the code in `cpp/src/agents/` (`ai_model.h` for the backends, `ai_trader.cpp` for the risk
 gate).
 
@@ -647,7 +648,7 @@ Rules: [AGENTS.md](../../AGENTS.md) section 1. References: [../install.md](../in
 
 ## 1. The tests
 
-    ctest --test-dir cpp/build --output-on-failure            # 20 suites
+    ctest --test-dir cpp/build --output-on-failure            # every suite passes
     cpp/build/tests/test_agents                               # one suite, every test's name and result
 
 A suite prints `ok` or `FAIL` per test with the file and line of each failed check. The suites cover OCC symbols,

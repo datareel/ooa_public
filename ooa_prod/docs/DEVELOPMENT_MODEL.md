@@ -15,8 +15,10 @@ ooa_public keeps an offline copy of this repo in `ooa_public/ooa_prod/`, refresh
 `automate/ooa_prod_staging_sync.sh`. Nothing runs from that copy. Both repos are on the project's private git server,
 with a private GitHub backup.
 
-OOA was built in C++ first (phases 0-7, 11/27/2026). ooa_public starts by porting that C++ to Python one module at
-a time, each one proven against the C++. From then on, new work goes the OSA way: Python first, then C++.
+OOA was built in C++ first (phases 0-7, 11/27/2026) and ooa_public ported that C++ to Python one module at a time,
+each one proven against the C++; that port was finished on 12/04/2026. The plan from there is the OSA way: Python
+first, then C++. Urgent production changes (12/08 to 12/23/2026) still went into the C++ first and are ported to the
+Python twin afterwards; the parity gates say when the two match again.
 
 ## From development to production
 

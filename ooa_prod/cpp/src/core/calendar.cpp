@@ -64,6 +64,15 @@ int weekday(const Date &d) {
 
 Date add_days(const Date &d, int n) { return civil_from_days(days_from_civil(d) + n); }
 
+bool early_close_day(const Date &d) {
+  static const Date kEarly[] = {{2026, 11, 27}, {2026, 12, 24}, {2027, 11, 26}, {2028, 11, 24}};
+  for(const Date &e : kEarly)
+    if(e == d) return true;
+  return false;
+}
+
+int market_close_minute(const Date &d) { return early_close_day(d) ? 13 * 60 : 16 * 60; }
+
 namespace {
 // The n-th Sunday (1-based) of a month
 Date nth_sunday(int year, int month, int n) {

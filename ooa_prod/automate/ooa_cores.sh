@@ -11,6 +11,10 @@
 # ooa_cores.sh presets                     the presets (automate/ooa_traders.example.json trader names)
 # ooa_cores.sh add NAME [--preset P] [--file core.json] [--underlyings SPY,QQQ] [--cash 100000] [--disabled]
 # ooa_cores.sh show NAME | enable NAME | disable NAME | remove NAME | promote NAME
+# ooa_cores.sh set NAME key=value ... [--allow-looser]   change settings (checked first; a running host applies them)
+# ooa_cores.sh check [NAME] [--file core.json]           is a core.json right? (read only)
+# ooa_cores.sh host-show | host-set key=value ... [--allow-looser]   the host's own settings, changed while it runs
+# ooa_cores.sh reload-keys                 the running host reads its keys again, tests them, then uses them
 # ooa_cores.sh scoreboard                  every core's scoreboard
 # ooa_cores.sh host                        the host, live on Alpaca OPRA snapshots (virtual fills only; Alpaca keys
 #                                          via drsecrets.sh); rescans every 5 s (SIGHUP: now); SIGTERM stops it
@@ -31,11 +35,14 @@ cmd="${1:-list}"
 [ $# -gt 0 ] && shift
 case "$cmd" in
   list|status|presets|scoreboard) exec "$OOA" cores "$cmd" --root "$ROOT" "$@" ;;
-  add|show|enable|disable|remove|promote) exec "$OOA" cores "$cmd" "${1:?NAME}" --root "$ROOT" "${@:2}" ;;
+  check|host-show|host-set|reload-keys) exec "$OOA" cores "$cmd" "$@" --root "$ROOT" ;;
+  add|show|set|enable|disable|remove|promote) exec "$OOA" cores "$cmd" "${1:?NAME}" --root "$ROOT" "${@:2}" ;;
   host)
     SECRETS="${DRSECRETS:-$HOME/git/osa_prod/automate/drsecrets.sh}"
     # shellcheck disable=SC1090
     [ -n "${APCA_API_KEY_ID:-}" ] || source "$SECRETS" news >/dev/null 2>&1
+    # Where the running host reads its keys again (ooa cores reload-keys): the same secrets loader
+    export OOA_KEYS_REFRESH="${OOA_KEYS_REFRESH:-$REPO/automate/ooa_keys_refresh.sh}"
     # The AI cores' model keys, from the same encrypted store (no plain text key files, 12/10/2026):
     # OOA_DRSECRETS_AI_GROUPS="gemini ..." names the drsecrets groups that set the cores' key_env variables
     for g in ${OOA_DRSECRETS_AI_GROUPS:-}; do
@@ -75,6 +82,8 @@ case "$cmd" in
         done ) > "$DATA/logs/ooa_osa_news.log" 2>&1 &
       NEWS=$!
     fi
+    # After a takeover: today's option quotes the other node shipped here become this node's (nothing to do otherwise)
+    OOA_DATA="$DATA" timeout 330 "$REPO/automate/ooa_db_backup.sh" adopt || echo "WARNING - today's shipped option quotes were not adopted" >&2
     "$OOA" cores host --root "$ROOT" --feed "${OOA_FEED:-opra}" "$@" &
     HOST=$!
     trap '[ -n "$HOST" ] && kill -TERM "$HOST" 2>/dev/null' TERM INT
@@ -94,5 +103,5 @@ case "$cmd" in
     pid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("pid",""))' "$ROOT/host.json" 2>/dev/null)
     [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || { echo "no cores host running on $ROOT"; exit 1; }
     kill -HUP "$pid" && echo "rescan requested (pid $pid)" ;;
-  *) sed -n 7,22p "$0"; exit 1 ;;
+  *) sed -n 7,26p "$0"; exit 1 ;;
 esac

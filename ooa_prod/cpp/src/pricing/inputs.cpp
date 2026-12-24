@@ -39,7 +39,8 @@ namespace pricing {
 
 Timestamp expiry_cutoff(const Contract &c) {
   if(c.settle_time == SettlementTime::AM) return eastern_to_utc(c.id.expiry, 9, 30);
-  return eastern_to_utc(c.id.expiry, 16, 0);
+  int close = market_close_minute(c.id.expiry);   // 1:00 PM on an early close
+  return eastern_to_utc(c.id.expiry, close / 60, close % 60);
 }
 
 double years_between(Timestamp from, Timestamp to) { return static_cast<double>(to - from) / kNsPerYear; }

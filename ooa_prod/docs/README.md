@@ -21,11 +21,12 @@ see [DEVELOPMENT_MODEL.md](DEVELOPMENT_MODEL.md) for the split.
 | [operations.md](operations.md) | the scripts, live mode with Alpaca, restart recovery, data and log locations, troubleshooting |
 | [cli.md](cli.md) | every `ooa` command and option, with real output |
 | [keys.md](keys.md) | OOA's encrypted key store (`ooa keys`, EPDB by default): unlock by password, key file, RSA, smart card, command, or AWS / GCP / Azure / Vault; where each key comes from |
-| [cores.md](cores.md) | model cores: several AI trader cores in one host, added / removed / edited / promoted with no restarts |
+| [cores.md](cores.md) | model cores: several cores (AI or fixed rules) in one host, added / removed / edited / promoted with no restarts |
+| [core_settings.md](core_settings.md) | the 12/14/2026 loss fix settings of a core: what each does, its legacy value, how to revert |
 | [personal_core.md](personal_core.md) | the personal rules core: fixed rules, no AI (12/08/2026; internal, a stub in the public copy) |
 | [website.md](website.md) | the production core posts its trades and results to https://ocacore.com/options/ |
 | [manager.md](manager.md) | the process manager: runs the cores host on market days (cron ensure, DRCM gate) |
-| [shared_options_feed.md](shared_options_feed.md) | the one live options fetcher: OOA writes every poll for OSA to read; request files |
+| [shared_options_feed.md](shared_options_feed.md) | the one live options fetcher: OOA writes every poll and the unusual options activity OSA reads; request files |
 | [standalone.md](standalone.md) | OOA on a node of its own: its own Alpaca news, ideas and open interest (OOA_STANDALONE=1, off) |
 | [reference/config.md](reference/config.md) | environment variables, the fee schedule, session settings, the launcher config |
 | [changelog.md](changelog.md) | the phases and changes with their branches, commits and notes |

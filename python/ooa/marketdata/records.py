@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 from ..core.calendar import parse_time
 from ..core.contract import default_contract
-from ..core.event_queue import QuoteUpdate, UnderlyingQuote
+from ..core.event_queue import POLL_NONE, QuoteUpdate, UnderlyingQuote
 from ..core.money import money_text, parse_money
 from ..core.occ import OccSymbol, parse_occ
 
@@ -34,13 +34,20 @@ class MarketRecord:
     open_interest: int = -1
     last_size: int = -1
     aggressor: str = ''    # 'B', 'S', 'M' or '' (unknown)
+    # Live sources only (not in the CSV or the day stores; 12/22/2026): when the exchange made the quote (0: not known,
+    # the record's time is used), and an underlying record's place in its poll (event_queue.py)
+    quote_ts: int = 0
+    poll: int = POLL_NONE
+    # A quote of a core's far chain (12/23/2026; alpaca_live.FarRange): only for the cores that asked for it
+    far: bool = False
 
     def quote(self):
         return QuoteUpdate(self.contract, self.bid, self.ask, self.bid_size, self.ask_size, self.last, self.volume,
-                           self.open_interest)
+                           self.open_interest, self.quote_ts if self.quote_ts > 0 else self.ts)
 
     def underlying_quote(self):
-        return UnderlyingQuote(self.underlying, self.last, self.bid, self.ask)
+        return UnderlyingQuote(self.underlying, self.last, self.bid, self.ask,
+                               self.quote_ts if self.quote_ts > 0 else self.ts, self.poll)
 
     def csv(self):
         sym = self.contract.to_compact() if self.kind == OPTION else self.underlying

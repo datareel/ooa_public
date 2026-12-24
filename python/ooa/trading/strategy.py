@@ -44,6 +44,25 @@ class StrategyContext:
     def mark(self, c):
         return self._s.mark(c)
 
+    def quote_age_on(self):
+        return self._s.cfg.max_quote_age_sec > 0
+
+    def quote_age_sec(self, q):
+        return self._s.quote_age_sec(q)
+
+    def stale(self, q):
+        return self._s.stale(q)
+
+    def stale_at(self, q, at):
+        return self._s.stale_at(q, at)
+
+    def wall_now(self):
+        """Live: the session's clock to the wall clock (after a slow model run)."""
+        self._s.wall_now()
+
+    def stock_stale(self, t):
+        return self._s.stock_stale(t)
+
     def position(self, c):
         return self._s.ledger.position(option_instrument(c))
 

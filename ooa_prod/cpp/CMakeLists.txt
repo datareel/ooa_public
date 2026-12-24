@@ -73,7 +73,7 @@ target_compile_options(ooa_trading PRIVATE -Wall -Wextra)
 
 # agents: the AI options traders (model backends, the trader strategy and its risk gate, the scoreboard, runners)
 add_library(ooa_agents STATIC src/agents/ai_model.cpp src/agents/ai_trader.cpp src/agents/osa_signals.cpp src/agents/rules_model.cpp src/agents/scoreboard.cpp src/agents/trader_runner.cpp
-            src/agents/cores.cpp src/agents/site_export.cpp)
+            src/agents/cores.cpp src/agents/core_manifest.cpp src/agents/host_settings.cpp src/agents/site_export.cpp)
 target_include_directories(ooa_agents PUBLIC src/agents)
 target_link_libraries(ooa_agents PUBLIC ooa_trading Threads::Threads)
 target_compile_options(ooa_agents PRIVATE -Wall -Wextra)
@@ -123,7 +123,7 @@ if(OOA_WX_CONFIG)
                ${CMAKE_CURRENT_SOURCE_DIR}/../version.txt)
   file(READ ${CMAKE_CURRENT_SOURCE_DIR}/../NOTICE OOA_NOTICE_TEXT)
   file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/../version.txt OOA_VERSION_TEXT LIMIT_COUNT 1)
-  if(NOT OOA_VERSION_TEXT)         # version.txt is empty today: the commit the build was configured from
+  if(NOT OOA_VERSION_TEXT)         # only when version.txt is empty: the commit the build was configured from
     execute_process(COMMAND git -C ${CMAKE_CURRENT_SOURCE_DIR} rev-parse --short HEAD OUTPUT_VARIABLE _ooa_rev
                     OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
     set(OOA_VERSION_TEXT "commit ${_ooa_rev}")
@@ -166,6 +166,8 @@ add_test(NAME test_cli COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli.sh $<T
 # test_analysis also serves the web UI from cpp/web
 set_tests_properties(test_analysis PROPERTIES ENVIRONMENT "OOA_WEB_DIR=${CMAKE_CURRENT_SOURCE_DIR}/web")
 # test_gui_start: the windows start without a display (--help) and the launcher's example config checks
+add_test(NAME test_db_backup COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_db_backup.sh $<TARGET_FILE:ooa> ${CMAKE_CURRENT_SOURCE_DIR}/..)
+add_test(NAME test_osa_news COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_osa_news.sh ${CMAKE_CURRENT_SOURCE_DIR}/..)
 add_test(NAME test_gui_start COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gui_start.sh ${OOA_BIN_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/..)
 # No test ever reads the person's own keys database (test_keys makes its own scratch ones)
 foreach(t test_live test_cli test_rules_core test_trading)

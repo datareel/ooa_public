@@ -8,4 +8,6 @@
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 # No test ever reads the person's own keys database (test_keys makes its own scratch ones)
 export OOA_KEYS_DB=/nonexistent/ooa_test_keys.ehd
+# Nor the person's own OSA and OOA data: a cores host writes OSA's watch list (12/24/2026: a test had replaced a live one)
+export OSA_DATA=/nonexistent/ooa_test_osa_data OOA_DATA=/nonexistent/ooa_test_ooa_data
 cd "${HERE}/python" && exec python3 -m unittest discover -s tests "$@"

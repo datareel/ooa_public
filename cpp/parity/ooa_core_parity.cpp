@@ -72,6 +72,9 @@ int main() {
       o << weekday(Date{static_cast<int>(I(2)), static_cast<int>(I(3)), static_cast<int>(I(4))});
     } else if(cmd == "add") {
       o << d2s(add_days(Date{static_cast<int>(I(2)), static_cast<int>(I(3)), static_cast<int>(I(4))}, static_cast<int>(I(5))));
+    } else if(cmd == "ec") {
+      Date d{static_cast<int>(I(2)), static_cast<int>(I(3)), static_cast<int>(I(4))};
+      o << (early_close_day(d) ? 1 : 0) << " " << market_close_minute(d);
     } else if(cmd == "dst") {
       o << (eastern_dst(Date{static_cast<int>(I(2)), static_cast<int>(I(3)), static_cast<int>(I(4))}, static_cast<int>(I(5))) ? 1 : 0);
     } else if(cmd == "e2u") {

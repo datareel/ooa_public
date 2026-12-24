@@ -26,6 +26,9 @@ class QuoteUpdate:
     last: int = 0
     volume: int = -1
     open_interest: int = -1
+    # When the exchange made this quote (12/22/2026; the poll or record time when the source has no quote time;
+    # 0: unknown, never judged stale). SessionConfig.max_quote_age_sec compares it with the session's clock.
+    ts: int = 0
 
 
 class Side(Enum):
@@ -65,12 +68,20 @@ class Timer:
     name: str = ''
 
 
+# Where an underlying's record stands in a live poll (12/22/2026). NONE: a source without polls (a replay, a CSV),
+# traders act on every price. MORE: the poll's other records (its option quotes) are still to come, traders wait.
+# COMPLETE: the poll's last record, every quote of it is in: traders decide now.
+POLL_NONE, POLL_MORE, POLL_COMPLETE = 0, 1, 2
+
+
 @dataclass
 class UnderlyingQuote:
     symbol: str = ''
     price: int = 0
     bid: int = 0   # the stock's quote when the source has one (0: last price only)
     ask: int = 0
+    ts: int = 0    # when this price was made (0: unknown), as QuoteUpdate.ts
+    poll: int = POLL_NONE
 
 
 class EventType(Enum):

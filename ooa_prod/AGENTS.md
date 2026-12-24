@@ -79,7 +79,7 @@ rests with the user. Naming an AI tool or model here is a reference only, not an
 | `docs/` | install, quickstart, operations, CLI, cores, manager, configuration ([docs/README.md](docs/README.md)) |
 | `docs/ai/` | these task guides |
 | `data/samples/` | the fee schedule and OCC symbol samples |
-| `python/ooa_oi/` | optional open interest from Yahoo |
+| `python/ooa_oi/` | optional open interest from Yahoo ([python/README.md](python/README.md)) |
 
 ## 3. The tasks
 
@@ -98,7 +98,7 @@ rests with the user. Naming an AI tool or model here is a reference only, not an
 
     cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
     nice -n 10 cmake --build cpp/build -j4
-    ctest --test-dir cpp/build --output-on-failure      # 20 suites, all pass; the live Alpaca test skips without keys
+    ctest --test-dir cpp/build --output-on-failure      # every suite passes; the live Alpaca test skips without keys
     automate/ooa_engine.sh demo                          # synthetic quotes, API on 127.0.0.1:8787
     automate/ooa_launcher.sh                             # the windows (needs the static wxWidgets build)
     automate/ooa_ai_traders.sh demo                      # the example AI traders on the demo quotes (stub models)

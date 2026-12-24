@@ -30,6 +30,7 @@ NOT FINANCIAL ADVICE: for data analysis only; see NOTICE.
 // source (the environment first, then the store; live trading keys refused; the record names).
 // ----------------------------------------------------------- //
 #include <stdlib.h>
+#include <sys/stat.h>
 
 #include <cstdio>
 #include <filesystem>
@@ -160,6 +161,7 @@ TEST(key_source) {
   CHECK(why.find("not open") != std::string::npos && why.find("MADE-UP") == std::string::npos);
   ::setenv("OOA_TEST_SRC_API_KEY", "from-env\n", 1);
   CHECK_EQ(keys::secret("OOA_TEST_SRC_API_KEY"), std::string("from-env"));
+  if(!have_epdb()) ::unsetenv("OOA_TEST_SRC_API_KEY");   // the store part below unsets it; without EPDB it is skipped
   ::setenv("ALPACA_LIVE_SECRET", "x", 1);
   why.clear();
   CHECK_EQ(keys::secret("ALPACA_LIVE_SECRET", &why), std::string(""));
@@ -329,4 +331,33 @@ TEST(run_program_io) {
 int main() {
   if(!have_epdb()) std::printf("skip: the EPDB tests (epdb_auth_tool not found: %s)\n", keys::KeyStore("", keys::Auth()).tool().c_str());
   return ooa_test::run_all();
+}
+
+// 12/23/2026: a key read again while the program runs; the one in use changes only through set_key
+TEST(key_read_again_while_running) {
+  std::string dir = scratch("ooa_test_keys_again");
+  ::setenv("OOA_KEYS_DB", sys::path_join(dir, "none.ehd").c_str(), 1);
+  ::setenv("OOA_TEST_AGAIN_API_KEY", "fake-old", 1);
+  keys::reset_key_source();
+  fs::create_directories(dir);
+  const std::string prog = sys::path_join(dir, "refresh.sh");
+  std::ofstream(prog) << "#!/bin/sh\ncat \"" << dir << "/$1\" 2>/dev/null || exit 3\n";
+  ::chmod(prog.c_str(), 0700);
+  ::setenv("OOA_KEYS_REFRESH", prog.c_str(), 1);
+  std::string why;
+  CHECK_EQ(keys::read_again("OOA_TEST_AGAIN_API_KEY", &why), std::string(""));   // the program finds none
+  CHECK(why.find("exit 3") != std::string::npos);
+  std::ofstream(sys::path_join(dir, "OOA_TEST_AGAIN_API_KEY")) << "fake-new\n";
+  CHECK_EQ(keys::read_again("OOA_TEST_AGAIN_API_KEY"), std::string("fake-new"));
+  CHECK_EQ(keys::secret("OOA_TEST_AGAIN_API_KEY"), std::string("fake-old"));
+  keys::set_key("OOA_TEST_AGAIN_API_KEY", "fake-new");
+  CHECK_EQ(keys::secret("OOA_TEST_AGAIN_API_KEY"), std::string("fake-new"));
+  CHECK_EQ(keys::read_again("ALPACA_LIVE_SECRET", &why), std::string(""));
+  CHECK(why.find("live trading key") != std::string::npos);
+  ::unsetenv("OOA_KEYS_REFRESH");
+  CHECK_EQ(keys::read_again("OOA_TEST_AGAIN_API_KEY"), std::string("fake-old"));   // without a program: the environment
+  keys::reset_key_source();
+  ::unsetenv("OOA_TEST_AGAIN_API_KEY");
+  ::unsetenv("OOA_KEYS_DB");
+  fs::remove_all(dir);
 }

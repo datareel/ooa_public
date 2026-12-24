@@ -94,6 +94,18 @@ std::string reverse_intent(const std::string &i) {
 
 }  // namespace
 
+int parse_hhmm(const std::string &s) {
+  int h = 0, m = 0;
+  char tail = 0;
+  if(std::sscanf(s.c_str(), "%d:%d%c", &h, &m, &tail) != 2 || h < 0 || h > 23 || m < 0 || m > 59) return -1;
+  return h * 60 + m;
+}
+
+static std::string hhmm_text(int minutes) {
+  std::string h = std::to_string(minutes / 60 % 24), m = std::to_string(minutes % 60);
+  return (h.size() < 2 ? "0" + h : h) + ":" + (m.size() < 2 ? "0" + m : m);
+}
+
 AiTraderConfig trader_config_from_json(const J &j) {
   AiTraderConfig c;
   c.name = j.value("name", std::string("ai_trader"));
@@ -115,8 +127,36 @@ AiTraderConfig trader_config_from_json(const J &j) {
   c.chain_strikes = j.value("chain_strikes", c.chain_strikes);
   c.chain_expiries = j.value("chain_expiries", c.chain_expiries);
   c.max_days = j.value("max_days", c.max_days);
+  if(j.contains("far_chain") && j["far_chain"].is_object()) {
+    const J &f = j["far_chain"];
+    c.far.on = true;
+    const std::string r = f.value("right", std::string("put"));
+    c.far.right = r == "call" ? 'C' : r == "both" ? 'B' : 'P';
+    c.far.min_days = f.value("min_days", c.far.min_days);
+    c.far.max_days = f.value("max_days", c.far.max_days);
+    c.far.min_otm_pct = f.value("min_otm_pct", c.far.min_otm_pct);
+    c.far.max_otm_pct = f.value("max_otm_pct", c.far.max_otm_pct);
+  }
   c.ai_policy = j.value("ai_policy", c.ai_policy);
   c.technicals = j.value("technicals", c.technicals);
+  // Loss fixes (12/14/2026), docs/core_settings.md
+  if(j.contains("last_entry") && j["last_entry"].is_string()) c.last_entry_min = parse_hhmm(j["last_entry"].get<std::string>());
+  if(j.contains("flat_by") && j["flat_by"].is_string()) c.flat_by_min = parse_hhmm(j["flat_by"].get<std::string>());
+  c.tp_sl_basis = j.value("tp_sl_basis", c.tp_sl_basis);
+  if(c.tp_sl_basis != "mid") c.tp_sl_basis = "paid";
+  c.combo_width_cap = j.value("combo_width_cap", c.combo_width_cap);
+  c.exit_style = j.value("exit_style", c.exit_style);
+  if(c.exit_style != "mid_walk") c.exit_style = "market";
+  c.exit_walk_steps = std::max(1, j.value("exit_walk_steps", c.exit_walk_steps));
+  c.exit_walk_sec = std::max(1, j.value("exit_walk_sec", c.exit_walk_sec));
+  c.credit_stop_max_ratio = std::max(0.0, j.value("credit_stop_max_ratio", c.credit_stop_max_ratio));
+  if(j.contains("prompt_notes")) {
+    const J &n = j["prompt_notes"];
+    if(n.is_string() && !n.get<std::string>().empty()) c.prompt_notes.push_back(n.get<std::string>());
+    if(n.is_array())
+      for(const J &x : n)
+        if(x.is_string() && !x.get<std::string>().empty()) c.prompt_notes.push_back(x.get<std::string>());
+  }
   if(j.contains("limits")) {
     const J &l = j["limits"];
     c.limits.max_contracts_per_order = l.value("max_contracts_per_order", c.limits.max_contracts_per_order);
@@ -130,6 +170,10 @@ AiTraderConfig trader_config_from_json(const J &j) {
     c.limits.max_shares_per_order = l.value("max_shares_per_order", c.limits.max_shares_per_order);
     c.limits.max_stock_pct = l.value("max_stock_pct", c.limits.max_stock_pct);
     c.limits.allow_short_stock = l.value("allow_short_stock", c.limits.allow_short_stock);
+    c.limits.max_period_premium = money_of(l, "max_period_premium", c.limits.max_period_premium);
+    c.limits.premium_period_months = l.value("premium_period_months", c.limits.premium_period_months);
+    c.limits.max_open_premium = money_of(l, "max_open_premium", c.limits.max_open_premium);
+    c.limits.long_options_only = l.value("long_options_only", c.limits.long_options_only);
   }
   return c;
 }
@@ -238,6 +282,10 @@ J news_context(const std::string &data_dir, const std::vector<std::string> &watc
   std::tm tm{};
   gmtime_r(&s0, &tm);
   std::strftime(since, sizeof(since), "%Y-%m-%dT%H:%M:%SZ", &tm);
+  // one item counts once, by its last line: an update has the same id, and the reader may give the last days again after
+  // OSA moved to the other computer
+  std::vector<J> items;
+  std::map<std::string, std::size_t> at;   // id -> its place in items
   for(int back = 1; back >= 0; back--) {
     std::time_t d = t - back * 86400;
     gmtime_r(&d, &tm);
@@ -248,24 +296,31 @@ J news_context(const std::string &data_dir, const std::vector<std::string> &watc
     while(std::getline(in, line)) {
       J j = J::parse(line, nullptr, false);
       if(!j.is_object()) continue;
-      std::string when = j.value("time", "");
-      if(when < since) continue;
-      std::string title = j.value("title", "").substr(0, 160);
-      std::string rating = j.value("rating", "");
-      if(!j.contains("symbols") || !j["symbols"].is_array()) continue;
-      for(const J &sy : j["symbols"]) {
-        if(!sy.is_string()) continue;
-        std::string sym = sy.get<std::string>();
-        Hot &h = hot[sym];
-        h.n++;
-        if(rating.rfind("up", 0) == 0) h.up++;
-        if(rating.rfind("down", 0) == 0) h.down++;
-        if(when >= h.latest_time) {
-          h.latest_time = when;
-          h.latest_title = title;
-        }
-        if(want.count(sym)) mine[sym].push_back({when, title});
+      std::string id = j.contains("id") && j["id"].is_string() ? j["id"].get<std::string>() : "";
+      auto it = id.empty() ? at.end() : at.find(id);
+      if(it != at.end()) { items[it->second] = std::move(j); continue; }
+      if(!id.empty()) at[id] = items.size();
+      items.push_back(std::move(j));
+    }
+  }
+  for(const J &j : items) {
+    std::string when = j.value("time", "");
+    if(when < since) continue;
+    std::string title = j.value("title", "").substr(0, 160);
+    std::string rating = j.value("rating", "");
+    if(!j.contains("symbols") || !j["symbols"].is_array()) continue;
+    for(const J &sy : j["symbols"]) {
+      if(!sy.is_string()) continue;
+      std::string sym = sy.get<std::string>();
+      Hot &h = hot[sym];
+      h.n++;
+      if(rating.rfind("up", 0) == 0) h.up++;
+      if(rating.rfind("down", 0) == 0) h.down++;
+      if(when >= h.latest_time) {
+        h.latest_time = when;
+        h.latest_title = title;
       }
+      if(want.count(sym)) mine[sym].push_back({when, title});
     }
   }
   std::vector<std::pair<std::string, Hot>> v(hot.begin(), hot.end());
@@ -599,6 +654,7 @@ void AiTrader::record_outcome(StrategyContext &ctx, const Entry &en) {
 
 void AiTrader::attach(Session &s) {
   session_ = &s;
+  s.set_combo_payoff_cap(cfg_.combo_width_cap);
   attach_strategy(s, *this);
 }
 
@@ -611,8 +667,30 @@ void AiTrader::update_config(const AiTraderConfig &cfg) {
   cfg_.starting_cash = keep.starting_cash;
   cfg_.account_type = keep.account_type;
   model_ = make_model(cfg_.model);
+  if(session_) session_->set_combo_payoff_cap(cfg_.combo_width_cap);
   load_policy();   // an AI policy stays the risk gate across manifest edits
   publish_underlyings();
+}
+
+void AiTrader::set_draining(bool on) {
+  std::unique_lock<std::mutex> lk;
+  if(session_) lk = std::unique_lock<std::mutex>(session_->mutex());
+  draining_ = on;
+  append("runs.log", (session_ ? eastern_iso(session_->now()) : std::string("-")) + (on ? " draining: no new entries, open ones are managed until they are closed" : " no longer draining"));
+  if(!on || !session_) return;
+  // The entries' orders still waiting: only those (an exit order keeps working)
+  std::vector<std::uint64_t> waiting;
+  std::set<std::uint64_t> exits;
+  for(const Entry &en : entries_)
+    if(en.exit_order) exits.insert(en.exit_order);
+  for(const auto &kv : session_->orders()) {
+    const Order &o = kv.second;
+    if(!working(o.state) || exits.count(kv.first)) continue;
+    bool opens = o.legs.empty() && (o.intent == Intent::BTO || o.intent == Intent::STO);
+    for(const auto &l : o.legs) opens = opens || l.intent == Intent::BTO || l.intent == Intent::STO;
+    if(opens) waiting.push_back(kv.first);
+  }
+  for(std::uint64_t id : waiting) session_->cancel(id, "core draining");
 }
 
 void AiTrader::append(const std::string &file, const std::string &line) const {
@@ -643,8 +721,13 @@ void AiTrader::on_close(StrategyContext &, const Date &) {}
 
 void AiTrader::on_event(StrategyContext &ctx, const Event &e) {
   if(e.type() != EventType::Underlying) return;
-  const std::string &u = std::get<UnderlyingQuote>(e.payload).symbol;
-  if(!cfg_.underlyings.empty() && std::find(cfg_.underlyings.begin(), cfg_.underlyings.end(), u) == cfg_.underlyings.end()) return;
+  const UnderlyingQuote &uq = std::get<UnderlyingQuote>(e.payload);
+  const std::string &u = uq.symbol;
+  // A live poll (12/22/2026): decide once, on its last record, when the option quotes of every name are in. Before, a
+  // plan ran on the poll's first stock price, with every option quote still the previous poll's. The last record may
+  // carry a name this core does not follow: it closes the poll for all.
+  if(uq.poll == UnderlyingQuote::Poll::More) return;
+  if(uq.poll == UnderlyingQuote::Poll::None && !cfg_.underlyings.empty() && std::find(cfg_.underlyings.begin(), cfg_.underlyings.end(), u) == cfg_.underlyings.end()) return;
   int sod = 0;
   Date d = utc_to_eastern_date(ctx.now(), &sod);
   if(day_.date != date_text(d)) {
@@ -654,13 +737,17 @@ void AiTrader::on_event(StrategyContext &ctx, const Event &e) {
   if(!restore_done_) {
     restore_done_ = true;
     restore_entries(ctx);
+    load_premium();
   }
   manage(ctx);
   int minute = sod / 60;
   bool in_window = false;
   for(const auto &w : cfg_.windows)
     if(minute >= w.first && minute <= w.second) in_window = true;
-  if(!in_window || !cfg_.enabled) return;
+  // No new plan after the stock close (4:00 PM, 1:00 PM on an early close): the option quotes stop moving and a
+  // virtual fill on them would not be real; the take profit, stop and expiry closes above still run
+  if(minute >= market_close_minute(d)) in_window = false;
+  if(!in_window || draining_ || !cfg_.enabled) return;
   if(last_run_ != INT64_MIN && ctx.now() - last_run_ < static_cast<Timestamp>(cfg_.every_min) * 60 * kNsPerSecond) return;
   last_run_ = ctx.now();
   run_once(ctx);
@@ -692,6 +779,12 @@ J AiTrader::build_context(StrategyContext &ctx) {
     c["news"] = news_context(data_dir, cfg_.underlyings, ctx.now());
     J pol = J::parse(read_text((fs::path(folder_) / "policy.json").string()), nullptr, false);
     if(pol.is_object() && pol.contains("notes")) c["your_policy_notes"] = pol["notes"];
+  }
+  if(l.max_period_premium > 0 || l.max_open_premium > 0) {
+    const Premium p = premium(ctx);
+    c["premium"] = {{"period_paid", p.period / 1e4}, {"period_cap", l.max_period_premium / 1e4}, {"period_months", l.premium_period_months},
+                    {"open", p.open / 1e4}, {"open_cap", l.max_open_premium / 1e4}, {"buys", p.buys},
+                    {"days_since_buy", p.last_buy ? J(days_from_civil(utc_to_eastern_date(ctx.now())) - days_from_civil(utc_to_eastern_date(p.last_buy))) : J()}};
   }
   c["positions"] = J::array();
   if(session_)
@@ -758,10 +851,20 @@ J AiTrader::build_context(StrategyContext &ctx) {
     for(const QuoteUpdate &q : qs) {
       double k = q.contract.strike_milli / 1000.0;
       std::string e = date_text(q.contract.expiry);
-      if(std::find(keep.begin(), keep.end(), e) == keep.end() || k < lo || k > hi) continue;
+      if(cfg_.far.on) {   // the far chain of this core, not the strikes near the price
+        const std::int64_t away = days_from_civil(q.contract.expiry) - days_from_civil(today);
+        const bool put = q.contract.right == OptionRight::Put;
+        const double otm = (put ? 1 - k / spot : k / spot - 1) * 100;
+        if(away < cfg_.far.min_days || away > cfg_.far.max_days || otm < cfg_.far.min_otm_pct || otm > cfg_.far.max_otm_pct ||
+           (cfg_.far.right != 'B' && (cfg_.far.right == 'P') != put)) continue;
+      } else if(std::find(keep.begin(), keep.end(), e) == keep.end() || k < lo || k > hi) continue;
       J qj = {{"symbol", q.contract.to_compact()}, {"expiry", e}, {"days", days_from_civil(q.contract.expiry) - days_from_civil(today)},
               {"right", q.contract.right == OptionRight::Call ? "C" : "P"}, {"strike", k}, {"bid", q.bid / 1e4}, {"ask", q.ask / 1e4},
               {"open_interest", q.open_interest}, {"volume", q.volume}};
+      if(ctx.quote_age_on()) {   // live: how old the quote is; an entry on a stale one is refused
+        qj["quote_age_sec"] = std::round(ctx.quote_age_sec(q));
+        if(ctx.stale(q)) qj["stale"] = true;
+      }
       if(q.bid > 0 && q.ask > 0) {
         double t = pricing::years_to_expiry(ctx.now(), default_contract(q.contract));
         pricing::IvResult iv = pricing::bsm_implied_vol((q.bid + q.ask) / 2e4, pricing::BsmInputs{spot, k, t, 0.04, 0, 0, q.contract.right});
@@ -823,11 +926,30 @@ void AiTrader::close_entry(StrategyContext &ctx, Entry &en, const std::string &w
                                   .dump());
     return;
   }
+  // An entry filled only in part (12/22/2026): the rest is cancelled, nothing more is bought once the exit is decided,
+  // and the exit is for what was filled, not for what was ordered ("not enough long contracts to close")
+  if(!en.restored)
+    if(const Order *in = ctx.order(en.order_id)) {
+      if(working(in->state)) ctx.cancel(en.order_id);
+      if(in->filled > 0) en.qty = std::min(en.qty, in->filled);
+    }
   for(const OrderLegSpec &l : en.legs) {
     if(ctx.position(l.contract) == 0) continue;   // already gone (expired, assigned)
     // A long leg with no bid is worth nothing to sell: leave it to expire (its risk is gone)
     const QuoteUpdate *q = ctx.quote(l.contract);
-    if(l.intent == "BTO" && (!q || q->bid <= 0)) {
+    if(!q || (q->bid <= 0 && q->ask <= 0)) {
+      // No quote yet (the host just started, or a poll failed): nothing is known about this leg, so the close waits
+      // for a quote and manage() judges it again on the next cycle (12/14/2026: before this a long leg with no quote
+      // was "left to expire" and the entry stayed closing with no order, so its stop never ran again)
+      if(!en.deferred_logged)
+        append("decisions.jsonl", J{{"time", eastern_iso(ctx.now())}, {"trader", cfg_.name}, {"exit", why}, {"entry_order", en.order_id},
+                                     {"state", "deferred"}, {"reason", "no quote for " + l.contract.to_compact() + ": retried next cycle"}}
+                                      .dump());
+      en.deferred_logged = true;
+      en.closed_why.clear();
+      return;
+    }
+    if(l.intent == "BTO" && q->bid <= 0) {   // quoted with no bid: worthless to sell, left to expire
       left += (left.empty() ? "" : " ") + l.contract.to_compact();
       continue;
     }
@@ -847,28 +969,126 @@ void AiTrader::close_entry(StrategyContext &ctx, Entry &en, const std::string &w
     o.contract = o.legs.front().contract;
   }
   o.quantity = en.qty;
+  if(cfg_.exit_style == "mid_walk") {
+    // What is still held (a walked limit may have filled in part before it was replaced)
+    std::int64_t held = en.qty;
+    for(const OrderLegSpec &l : (o.legs.empty() ? std::vector<OrderLegSpec>{OrderLegSpec{o.contract, o.intent, 1}} : o.legs))
+      held = std::min<std::int64_t>(held, std::llabs(ctx.position(l.contract)) / std::max(1, l.ratio));
+    if(held > 0) o.quantity = held;
+    // exit_style mid_walk (12/14/2026): step 0 a limit at the mid, each step exit_walk_sec later a limit nearer the
+    // far side, after exit_walk_steps a market order; the fill simulator fills a limit only when the far side
+    // reaches it (a sale when the bid is at or over it)
+    Price lim = 0;
+    if(en.walk_step < cfg_.exit_walk_steps && walk_limit(ctx, o, en.walk_step, lim)) {
+      o.type = "limit";
+      o.limit = lim;
+      en.walk_at = ctx.now();
+      en.walk_step++;
+    } else {
+      o.type = "market";
+      en.walk_step = cfg_.exit_walk_steps + 1;   // the last step: no more walking
+    }
+  }
   o.tag = "ai:" + cfg_.name;
   o.decision = {{"trader", cfg_.name}, {"exit", why}, {"method", en.method}, {"entry_order", std::to_string(en.order_id)},
                 {"entry_net", money_text(en.entry_net)}, {"left_to_expire", left}};
+  if(o.type == "limit") o.decision.push_back({"walk_step", std::to_string(en.walk_step)});
   en.exit_order = ctx.submit(o);
   const Order *x = ctx.order(en.exit_order);
   en.closing = x && x->state != OrderState::Rejected;
-  append("decisions.jsonl", J{{"time", eastern_iso(ctx.now())}, {"trader", cfg_.name}, {"exit", why}, {"entry_order", en.order_id},
-                               {"exit_order", en.exit_order}, {"state", x ? to_string(x->state) : "none"}, {"reason", x ? x->reason : ""}}
-                                .dump());
+  if(!en.closing) en.walk_step = 0;
+  J rec = {{"time", eastern_iso(ctx.now())}, {"trader", cfg_.name}, {"exit", why}, {"entry_order", en.order_id},
+           {"exit_order", en.exit_order}, {"state", x ? to_string(x->state) : "none"}, {"reason", x ? x->reason : ""}};
+  if(o.type == "limit") rec["limit"] = static_cast<double>(o.limit) / kPriceScale, rec["walk_step"] = en.walk_step;
+  append("decisions.jsonl", rec.dump());
 }
 
+bool AiTrader::walk_limit(StrategyContext &ctx, const OrderSubmit &o, int step, Price &limit) const {
+  const int n = std::max(1, cfg_.exit_walk_steps);
+  const Price tick = 100;   // $0.01
+  auto at = [&](Price mid, Price far) { return mid + (far - mid) * step / n; };
+  if(o.legs.empty()) {
+    const QuoteUpdate *q = ctx.quote(o.contract);
+    if(!q || q->bid <= 0 || q->ask <= 0 || q->ask < q->bid) return false;
+    bool buy = o.intent == "BTO" || o.intent == "BTC";
+    Price mid = (q->bid + q->ask) / 2;
+    Price v = at(mid, buy ? q->ask : q->bid);
+    limit = buy ? (v + tick - 1) / tick * tick : v / tick * tick;   // a sale rounds down, a buy up: toward the fill
+    return limit > 0;
+  }
+  Price mid = 0, far = 0;   // net per combo, debit > 0
+  for(const OrderLegSpec &l : o.legs) {
+    const QuoteUpdate *q = ctx.quote(l.contract);
+    if(!q || q->bid <= 0 || q->ask <= 0 || q->ask < q->bid) return false;
+    bool buy = l.intent == "BTO" || l.intent == "BTC";
+    mid += (buy ? 1 : -1) * (q->bid + q->ask) / 2 * l.ratio;
+    far += (buy ? 1 : -1) * (buy ? q->ask : q->bid) * l.ratio;
+  }
+  Price v = at(mid, far);
+  limit = v >= 0 ? (v + tick - 1) / tick * tick : -((-v) / tick * tick);   // up toward the far side
+  return limit != 0;
+}
+
+std::string AiTrader::prompt_text() const {
+  if(cfg_.prompt_notes.empty()) return prompt_;
+  std::string p = prompt_ + "\n\n## This core's guidance (set by its owner in core.json)\n\n";
+  for(const std::string &n : cfg_.prompt_notes) p += "- " + n + "\n";
+  return p;
+}
+
+// Seconds after midnight ET from which an entry with a leg that expires today is closed: 30 minutes before the close,
+// 15:30 (12:30 on an early close). manage() closes from it and run_once() refuses new entries from it.
+namespace {
+int expiry_close_sec(const Date &d) { return (market_close_minute(d) - 30) * 60; }
+}  // namespace
+
 void AiTrader::manage(StrategyContext &ctx) {
-  Date today = utc_to_eastern_date(ctx.now());
+  int sod = 0;
+  const Date today = utc_to_eastern_date(ctx.now(), &sod);
+  // flat_by (12/14/2026): no entry is held past this time of the day (an early close: 15 minutes before it at the
+  // latest); before the open nothing is closed
+  const bool flat_close = cfg_.flat_by_min >= 0 && sod >= 9 * 3600 + 30 * 60 &&
+                          sod >= std::min(cfg_.flat_by_min, market_close_minute(today) - 15) * 60;
   for(Entry &en : entries_) {
     const Order *o = ctx.order(en.order_id);
     if(en.closing) {
       // An exit order that ended unfilled (a DAY order at the close, a leg with no bid): try again
       const Order *x = en.exit_order ? ctx.order(en.exit_order) : nullptr;
-      if(x && !working(x->state) && x->state != OrderState::Filled) en.closing = false;
-      else continue;
+      if(x && working(x->state) && en.walk_step > 0 && en.walk_step <= cfg_.exit_walk_steps &&
+         ctx.now() - en.walk_at >= static_cast<Timestamp>(cfg_.exit_walk_sec) * kNsPerSecond) {
+        // exit_style mid_walk: the limit did not fill in exit_walk_sec; the next step's limit (the last: a market
+        // order). A venue that cancels later leaves it working: the next cycle looks again
+        ctx.cancel(en.exit_order);
+        x = ctx.order(en.exit_order);
+        if(x && !working(x->state) && x->filled < x->quantity) {
+          en.closing = false;
+          std::string why = en.closed_why;
+          close_entry(ctx, en, why);
+        }
+        continue;
+      }
+      if(x && !working(x->state) && x->state != OrderState::Filled) en.closing = false, en.walk_step = 0;
+      else if(!x && en.stock.empty()) {
+        // Closing with no order (every held leg was left to expire for want of a bid): once a held long leg has a
+        // bid again it can be sold, so the close is judged again instead of waiting forever
+        bool bid_back = false;
+        for(const OrderLegSpec &l : en.legs) {
+          const QuoteUpdate *q = ctx.quote(l.contract);
+          if(ctx.position(l.contract) != 0 && q && q->bid > 0) bid_back = true;
+        }
+        if(bid_back) en.closing = false;
+        else continue;
+      } else continue;
     }
-    if(!en.restored && (!o || o->filled == 0)) continue;
+    int days_left = 9999;
+    for(const OrderLegSpec &l : en.legs)
+      days_left = std::min<int>(days_left, (int)(days_from_civil(l.contract.expiry) - days_from_civil(today)));
+    const bool expiry_close = days_left < 0 || (days_left == 0 && sod >= expiry_close_sec(today));
+    if(!en.restored && (!o || o->filled == 0)) {
+      // Still waiting to fill at its close time (12/23/2026): cancelled, or it would be bought only to be closed at once
+      if(o && working(o->state) && (expiry_close || flat_close)) ctx.cancel(en.order_id);
+      continue;
+    }
     if(en.entry_net == 0 && o) {
       // The net per share the entry paid (debit > 0) or received (credit < 0)
       Price avg = o->average_price();
@@ -876,32 +1096,59 @@ void AiTrader::manage(StrategyContext &ctx) {
     }
     Price value = 0;
     bool marked = true;
-    int days_left = 9999;
     if(!en.stock.empty()) {   // shares: the stock's price (a short entry's value is the negative)
       Price sp = 0;
       marked = ctx.spot(en.stock, sp) && sp > 0;
       value = en.stock_intent == "STO" ? -sp : sp;
     }
+    bool quoted = true;   // every option leg marked at a real, fresh two-sided quote (mid), not the model fallback
+    std::string old;      // the legs marked at a stale quote
     for(const OrderLegSpec &l : en.legs) {
       Mark m = ctx.mark(l.contract);
       if(m.source == "none") marked = false;
+      if(m.source != "mid") quoted = false;
+      if(m.source == "stale") old += (old.empty() ? "" : " ") + l.contract.to_compact();
       bool buy = l.intent == "BTO";
       value += (buy ? 1 : -1) * m.price * l.ratio;
-      days_left = std::min<int>(days_left, (int)(days_from_civil(l.contract.expiry) - days_from_civil(today)));
     }
     if(!marked) continue;
+    if(!en.stock.empty() && ctx.stock_stale(en.stock)) {
+      quoted = false;
+      old = en.stock;
+    }
+    // Shown once each way in decisions.jsonl: a held entry whose quotes went stale has no working stop until they return
+    if(!old.empty() && !en.stale_logged)
+      append("decisions.jsonl", J{{"time", eastern_iso(ctx.now())}, {"trader", cfg_.name}, {"stale", old}, {"entry_order", en.order_id},
+                                   {"state", "waiting"}, {"reason", "stale quote: take profit and stop wait for a fresh one"}}.dump());
+    else if(old.empty() && quoted && en.stale_logged)
+      append("decisions.jsonl", J{{"time", eastern_iso(ctx.now())}, {"trader", cfg_.name}, {"entry_order", en.order_id},
+                                   {"state", "resumed"}, {"reason", "fresh quotes again: take profit and stop judged"}}.dump());
+    if(!old.empty()) en.stale_logged = true;
+    else if(quoted) en.stale_logged = false;
+    // The take profit and the stop are judged only on real quotes: a model price (no quote yet after a restart, or a
+    // one sided quote) is a guess, 12/14/2026: a 30% vol model price fired stops at the 09:30 start
+    if(!quoted && !expiry_close && !flat_close) continue;
+    if(quoted) en.deferred_logged = false;
     en.last_value = value;
     en.valued = true;
     if(!en.opened) en.opened = ctx.now();
-    double base = std::fabs(static_cast<double>(en.entry_net));
-    double pnl = static_cast<double>(value - en.entry_net);
-    // Expiry day: closed from 15:30 ET (the take profit and stop work all day), so no entry drifts into expiry,
-    // exercise or assignment by accident; a 0 or 1 day trade still gets its last day
-    int sod = 0;
-    utc_to_eastern_date(ctx.now(), &sod);
-    if(days_left < 0 || (days_left == 0 && sod >= 15 * 3600 + 30 * 60)) close_entry(ctx, en, "expiry day close");
+    // tp_sl_basis mid (12/14/2026): judged from the entry's mid net, so the half spread paid to enter is not counted
+    // as a loss toward the stop (nor as a gain needed toward the take profit)
+    Price ref = en.entry_net;
+    if(cfg_.tp_sl_basis == "mid" && en.entry_mid != 0 && (en.entry_mid > 0) == (en.entry_net > 0)) ref = en.entry_mid;
+    double base = std::fabs(static_cast<double>(ref));
+    double pnl = static_cast<double>(value - ref);
+    // credit_stop_max_ratio (12/14/2026): a credit entry's stop is at most that many times its take profit, so a
+    // credit trade's loss is no bigger than its win
+    double sl_pct = en.stop_loss_pct;
+    if(cfg_.credit_stop_max_ratio > 0 && en.entry_net < 0) sl_pct = std::min(sl_pct, cfg_.credit_stop_max_ratio * en.take_profit_pct);
+    // Expiry day: closed from 30 minutes before the close, 15:30 ET (12:30 on an early close: the take profit and
+    // stop work all day), so no entry drifts into expiry, exercise or assignment by accident; a 0 or 1 day trade
+    // still gets its last day
+    if(expiry_close) close_entry(ctx, en, "expiry day close");
+    else if(flat_close) close_entry(ctx, en, "flat by " + hhmm_text(cfg_.flat_by_min));
     else if(base > 0 && pnl >= en.take_profit_pct / 100.0 * base) close_entry(ctx, en, "take profit");
-    else if(base > 0 && pnl <= -en.stop_loss_pct / 100.0 * base) close_entry(ctx, en, "stop loss");
+    else if(base > 0 && pnl <= -sl_pct / 100.0 * base) close_entry(ctx, en, "stop loss");
   }
   // Entries whose positions are gone (closed, expired, assigned) are done
   entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
@@ -931,6 +1178,7 @@ void AiTrader::manage(StrategyContext &ctx) {
 void AiTrader::restore_entries(StrategyContext &ctx) {
   // Take profit / stop of each entry from the plan that opened it (decisions.jsonl entries with an order_id)
   std::map<std::uint64_t, std::pair<double, double>> tpsl;
+  std::map<std::uint64_t, Price> mids;   // tp_sl_basis mid: the entry's mid net when it was submitted
   std::ifstream dl((fs::path(folder_) / "decisions.jsonl").string());
   std::string line;
   while(std::getline(dl, line)) {
@@ -940,6 +1188,8 @@ void AiTrader::restore_entries(StrategyContext &ctx) {
       if(e.contains("order_id") && e["order_id"].is_number_unsigned()) {
         bool shares = e.contains("stock") && e["stock"].is_string();   // a stock entry's defaults are 20 / 10
         tpsl[e["order_id"].get<std::uint64_t>()] = {e.value("take_profit_pct", shares ? 20.0 : 50.0), e.value("stop_loss_pct", shares ? 10.0 : 50.0)};
+        if(e.contains("entry_mid") && e["entry_mid"].is_number())
+          mids[e["order_id"].get<std::uint64_t>()] = static_cast<Price>(std::llround(e["entry_mid"].get<double>() * kPriceScale));
       }
   }
   std::map<std::uint64_t, Entry> open;
@@ -999,6 +1249,7 @@ void AiTrader::restore_entries(StrategyContext &ctx) {
       en.take_profit_pct = tpsl[id].first;
       en.stop_loss_pct = tpsl[id].second;
     }
+    if(mids.count(id)) en.entry_mid = mids[id];
     open[id] = en;
   }
   int n = 0;
@@ -1015,6 +1266,79 @@ void AiTrader::restore_entries(StrategyContext &ctx) {
     }
   }
   if(n) append("runs.log", eastern_iso(ctx.now()) + " restored " + std::to_string(n) + " open entries from the journal (take profit / stop management resumes)");
+}
+
+// ---- the premium budget (12/23/2026) ----
+
+// Every option purchase in the journal: the budget's memory across restarts
+void AiTrader::load_premium() {
+  std::ifstream in((fs::path(folder_) / "journal.jsonl").string());
+  std::string line;
+  while(std::getline(in, line)) {
+    if(line.find("\"event\": \"fill\"") == std::string::npos) continue;
+    const J j = J::parse(line, nullptr, false);
+    if(!j.is_object() || j.value("event", "") != "fill" || j.value("stock", false) || j.value("intent", "") != "BTO") continue;
+    if(!j.contains("price") || !j["price"].is_number()) continue;
+    auto &p = paid_[j.value("order_id", 0ULL)];
+    if(!p.first) p.first = j.value("ts", 0LL);
+    p.second += static_cast<Price>(std::llround(j["price"].get<double>() * kPriceScale)) * 100 * j.value("qty", 0LL);
+    if(j.contains("fee") && j["fee"].is_number()) p.second += static_cast<Price>(std::llround(j["fee"].get<double>() * kPriceScale));
+  }
+}
+
+AiTrader::Premium AiTrader::premium(StrategyContext &ctx) {
+  Premium out;
+  if(!session_) return out;
+  for(const auto &kv : session_->orders()) {
+    const Order &o = kv.second;
+    if(o.is_stock() || o.combo() || o.intent != Intent::BTO) continue;
+    if(o.filled > 0) {
+      auto &p = paid_[kv.first];
+      if(!p.first) p.first = ctx.now();
+      p.second = std::max(p.second, o.filled_value * 100 + o.fees);
+    }
+    if(working(o.state)) {   // not filled yet: its whole cost is spoken for, in this period too
+      const QuoteUpdate *q = ctx.quote(o.contract);
+      const Price px = o.limit > 0 ? o.limit : q ? q->ask : 0;
+      const Price rest = px * 100 * o.remaining() + session_->config().fees.fill_fee(o.remaining(), o.filled == 0);
+      out.period += rest;
+      out.open += rest;
+      out.last_buy = ctx.now();
+      if(o.filled == 0) out.buys++;
+    }
+  }
+  const int months = std::max(1, cfg_.limits.premium_period_months);
+  auto block = [&](Timestamp t) {
+    const Date d = utc_to_eastern_date(t);
+    return d.year * 12 + (d.month - 1) / months * months;
+  };
+  for(const auto &kv : paid_) {
+    if(block(kv.second.first) == block(ctx.now())) out.period += kv.second.second;
+    out.buys++;
+    out.last_buy = std::max(out.last_buy, kv.second.first);
+  }
+  for(const PositionView &p : session_->positions())
+    if(p.qty > 0 && p.instrument.rfind("O:", 0) == 0) out.open += std::max<Price>(0, p.basis);
+  return out;
+}
+
+std::string AiTrader::premium_refusal(StrategyContext &ctx, const OrderSubmit &o) {
+  const RiskLimits &l = cfg_.limits;
+  const bool budget = l.max_period_premium > 0 || l.max_open_premium > 0;
+  if(!budget && !l.long_options_only) return "";
+  if(!o.stock.empty() || !o.legs.empty() || o.intent == "STO" || o.intent == "BTC")
+    return std::string("risk: ") + (l.long_options_only ? "long_options_only" : "a premium budget") + ": only single options are bought and sold";
+  if(!budget || o.intent != "BTO") return "";
+  const QuoteUpdate *q = ctx.quote(o.contract);
+  const Price px = o.type == "limit" ? o.limit : q ? q->ask : 0;
+  if(px <= 0) return "risk: no price to hold against the premium budget";
+  const Price cost = px * 100 * o.quantity + session_->config().fees.fill_fee(o.quantity, true);
+  const Premium p = premium(ctx);
+  if(l.max_period_premium > 0 && p.period + cost > l.max_period_premium)
+    return "risk: max_period_premium: " + money_text(p.period + cost) + " > " + money_text(l.max_period_premium) + " (paid in this period: " + money_text(p.period) + ")";
+  if(l.max_open_premium > 0 && p.open + cost > l.max_open_premium)
+    return "risk: max_open_premium: " + money_text(p.open + cost) + " > " + money_text(l.max_open_premium);
+  return "";
 }
 
 void AiTrader::run_once(StrategyContext &ctx) {
@@ -1035,7 +1359,11 @@ void AiTrader::run_once(StrategyContext &ctx) {
   J context = build_context(ctx);
   context["decision_file"] = dec_file;
   std::ofstream(ctx_file) << context.dump(1);
-  ModelReply reply = model_->decide(prompt_, ctx_file, dec_file, (fs::path(folder_) / "context").string());
+  const Timestamp asked = ctx.now();   // the quotes the plan is made on
+  ModelReply reply = model_->decide(prompt_text(), ctx_file, dec_file, (fs::path(folder_) / "context").string());
+  // A live model run takes seconds to minutes: the clock moves on with it, so the quotes held are as old as they are.
+  // An order then waits in the session for the next poll instead of filling on a price from before the run
+  ctx.wall_now();
   append("runs.log", now + " run " + std::to_string(runs_) + " " + cfg_.model.backend + ": " + (reply.ok ? "ok" : reply.why) + "\n" + reply.log);
   if(reply.cost_usd > 0 || (cfg_.model.backend != "stub" && cfg_.model.backend != "rules"))
     append("costs.jsonl", J{{"time", now}, {"run", runs_}, {"backend", cfg_.model.backend}, {"model", cfg_.model.model}, {"cost_usd", reply.cost_usd}}.dump());
@@ -1098,6 +1426,10 @@ void AiTrader::run_once(StrategyContext &ctx) {
   // The spot and the read of each underlying, for the decision records
   std::map<std::string, J> reads;
   for(const J &u : context["underlyings"]) reads[u.value("symbol", "")] = u;
+  // last_entry (12/14/2026): no new entries from this time of the day (exits and the plan's exits still run)
+  int sod_now = 0;
+  const Date et_now = utc_to_eastern_date(ctx.now(), &sod_now);
+  const bool late = cfg_.last_entry_min >= 0 && sod_now >= cfg_.last_entry_min * 60;
   if(plan.contains("entries") && plan["entries"].is_array())
     for(const J &e : plan["entries"]) {
       J out = e;
@@ -1133,7 +1465,11 @@ void AiTrader::run_once(StrategyContext &ctx) {
                         {"spot", u.contains("spot") ? u["spot"].dump() : ""},
                         {"context_file", ctx_file}};
           bad = risk_check(cfg_.limits, o, *session_, day_);
+          if(bad.empty()) bad = premium_refusal(ctx, o);
           if(!bad.empty()) bad = "risk: " + bad;
+          if(bad.empty() && late && (in == "BTO" || in == "STO")) bad = "no new entries from " + hhmm_text(cfg_.last_entry_min) + " (last_entry)";
+          if(bad.empty() && (in == "BTO" || in == "STO") && ctx.stock_stale(t)) bad = "stale quote " + t;
+          if(bad.empty() && (in == "BTO" || in == "STO") && draining_) bad = "the core is draining: no new entries";
         }
         if(!bad.empty()) {
           out["status"] = "refused";
@@ -1201,7 +1537,21 @@ void AiTrader::run_once(StrategyContext &ctx) {
                       {"near_tag", u.contains("read") ? u["read"].value("near_tag", "") : ""},
                       {"context_file", ctx_file}};
         bad = risk_check(cfg_.limits, o, *session_, day_);
+        if(bad.empty()) bad = premium_refusal(ctx, o);
         if(!bad.empty()) bad = "risk: " + bad;
+        if(bad.empty() && late) bad = "no new entries from " + hhmm_text(cfg_.last_entry_min) + " (last_entry)";
+        if(bad.empty() && draining_) bad = "the core is draining: no new entries";
+        for(const OrderLegSpec &l : o.legs.empty() ? std::vector<OrderLegSpec>{OrderLegSpec{o.contract, o.intent, 1}} : o.legs) {
+          if(!bad.empty() || (l.intent != "BTO" && l.intent != "STO")) continue;
+          // manage() would close it at once ("expiry day close"): the spread and two fees for nothing (12/22/2026)
+          const auto days = days_from_civil(l.contract.expiry) - days_from_civil(et_now);
+          if(days < 0) bad = "expired: " + l.contract.to_compact();
+          else if(days == 0 && sod_now >= expiry_close_sec(et_now))
+            bad = l.contract.to_compact() + " expires today, after the expiry close time (" + hhmm_text(expiry_close_sec(et_now) / 60) + ")";
+          const QuoteUpdate *q = ctx.quote(l.contract);
+          if(bad.empty() && q && ctx.stale_at(*q, asked))
+            bad = "stale quote " + l.contract.to_compact() + " " + std::to_string(static_cast<long>((asked - q->ts) / kNsPerSecond)) + "s";
+        }
       }
       if(!bad.empty()) {
         out["status"] = "refused";
@@ -1215,6 +1565,18 @@ void AiTrader::run_once(StrategyContext &ctx) {
         else {
           Entry en;
           en.legs = o.legs.empty() ? std::vector<OrderLegSpec>{OrderLegSpec{o.contract, o.intent, 1}} : o.legs;
+          // The legs' mid net now (debit > 0), for tp_sl_basis mid; kept in the decision so a restart has it
+          Price mid = 0;
+          bool two_sided = true;
+          for(const OrderLegSpec &l : en.legs) {
+            const QuoteUpdate *q = ctx.quote(l.contract);
+            if(!q || q->bid <= 0 || q->ask <= 0 || ctx.stale(*q)) two_sided = false;
+            else mid += (l.intent == "BTO" || l.intent == "BTC" ? 1 : -1) * (q->bid + q->ask) / 2 * l.ratio;
+          }
+          if(two_sided && mid != 0) {
+            en.entry_mid = mid;
+            out["entry_mid"] = static_cast<double>(mid) / kPriceScale;
+          }
           en.qty = o.quantity;
           en.take_profit_pct = e.value("take_profit_pct", 50.0);
           en.stop_loss_pct = e.value("stop_loss_pct", 50.0);

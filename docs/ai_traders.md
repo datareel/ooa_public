@@ -92,6 +92,9 @@ the api backend elsewhere (for a test server).
 | `chain_expiries` | 3 | expiries in the context |
 | `max_days` | 45 | the farthest expiry in the context (days) |
 | `limits` | see below | the risk gate |
+| `technicals` | true | OSA's own price indicators for each underlying in the context, when OSA has them |
+| `far_chain` | none | options beyond the common poll, for this core only: `right` (`put`, `call` or `both`; put), `min_days` (30), `max_days` (180), `min_otm_pct` (5), `max_otm_pct` (45). Asked after every common poll |
+| `last_entry`, `flat_by`, `tp_sl_basis`, `exit_style`, ... | off | [core_settings.md](core_settings.md) |
 
 `limits`:
 
@@ -107,6 +110,10 @@ the api backend elsewhere (for a test server).
 | `max_shares_per_order` | 1000 | shares in one stock order (12/06/2026) |
 | `max_stock_pct` | 50 | a stock position's value after an opening stock order, in percent of equity |
 | `allow_short_stock` | false | allow selling shares short (SHORT); a cash account never can |
+| `max_period_premium` | none | the premium paid for options in one period, kept across restarts (12/23/2026). With this or the next limit only single options are bought and sold |
+| `premium_period_months` | 1 | that period: 1 a calendar month, 3 a quarter, 12 a year |
+| `max_open_premium` | none | the premium paid for the options held |
+| `long_options_only` | false | no short legs, no spreads, no shares |
 
 Stock entries (12/06/2026): a plan entry `{"stock": "NVDA", "intent": "BUY|SELL|SHORT|COVER", "qty": 100,
 "limit": 181.5, "take_profit_pct": 20, "stop_loss_pct": 10, "reason": "[method] why"}` trades the shares (market

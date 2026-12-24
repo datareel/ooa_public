@@ -64,6 +64,12 @@ public:
   const QuoteUpdate *quote(const OccSymbol &c) const { return s_.quote(c); }
   bool spot(const std::string &t, Price &out) const { return s_.spot(t, out); }
   Mark mark(const OccSymbol &c) const { return s_.mark(c); }
+  bool quote_age_on() const { return s_.config().max_quote_age_sec > 0; }
+  double quote_age_sec(const QuoteUpdate &q) const { return s_.quote_age_sec(q); }
+  bool stale(const QuoteUpdate &q) const { return s_.stale(q); }
+  bool stale_at(const QuoteUpdate &q, Timestamp at) const { return s_.stale_at(q, at); }
+  void wall_now() { s_.wall_now(); }   // live: the session's clock to the wall clock (after a slow model run)
+  bool stock_stale(const std::string &t) const { return s_.stock_stale(t); }
   std::int64_t position(const OccSymbol &c) const { return s_.ledger().position(Session::option_instrument(c)); }
   // Shares (12/06/2026): the position in a ticker's stock and its last quote
   std::int64_t stock_position(const std::string &t) const { return s_.ledger().position(Session::stock_instrument(t)); }
